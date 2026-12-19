@@ -1,0 +1,549 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>🎁 劇透暗標交換禮物</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<style>
+  body { background: radial-gradient(1200px 600px at 10% -10%, #4c1d95 0%, transparent 60%),
+                      radial-gradient(900px 500px at 110% 10%, #9d174d 0%, transparent 55%), #0b0614; }
+  .glass { background: rgba(255,255,255,0.06); backdrop-filter: blur(8px); border: 1px solid rgba(255,255,255,0.10); }
+  .pulse-ring { animation: ring 1.2s ease-in-out infinite; }
+  @keyframes ring { 0%,100% { box-shadow: 0 0 0 0 rgba(244,63,94,.6); } 50% { box-shadow: 0 0 0 14px rgba(244,63,94,0); } }
+  .pop { animation: pop .35s ease-out; }
+  @keyframes pop { from { transform: scale(.92); opacity: 0; } to { transform: scale(1); opacity: 1; } }
+  .no-tap { -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
+  #qrcode img, #qrcode canvas { border: 8px solid white; border-radius: 8px; }
+</style>
+</head>
+<body class="min-h-screen text-white antialiased">
+<div id="app"></div>
+<div id="toasts" class="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 flex flex-col gap-2 w-[92%] max-w-md pointer-events-none"></div>
+
+<script>
+// ===================== 設定（部署前填寫） =====================
+const SUPABASE_URL      = '';   // 例如 https://xxxxxxxx.supabase.co
+const SUPABASE_ANON_KEY = '';   // Supabase → Project Settings → API → anon public key
+const HOST_KEY          = '2048';  // 要改的話，SQL 裡 _assert_host() 也要一起改
+const ROUND_SECONDS     = 120;     // 每輪秒數
+const AUTO_SETTLE       = true;    // 大電視倒數歸零時自動結算
+// =============================================================
+
+const STATUS_LABEL = {
+  WAITING: '等待開波', BIDDING: '競投中', TIE_BREAK: '決鬥中',
+  PENALTY_READY: '等待懲罰區', REVEAL: '已揭曉'
+};
+const STATUS_COLOR = {
+  WAITING: 'bg-slate-600', BIDDING: 'bg-emerald-500', TIE_BREAK: 'bg-rose-600',
+  PENALTY_READY: 'bg-amber-500', REVEAL: 'bg-fuchsia-600'
+};
+const LS_KEY = 'prize_session_v1';
+const IS_HOST = new URLSearchParams(location.search).get('host') === HOST_KEY;
+const $app = document.getElementById('app');
+
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+const clueChips = (clues, size = 'text-sm') =>
+  (clues || []).map(c => `<span class="${size} px-2 py-0.5 rounded-full bg-white/10 border border-white/15">${esc(c)}</span>`).join(' ');
+
+function toast(msg, kind = 'info') {
+  const color = { info: 'bg-slate-800', ok: 'bg-emerald-700', err: 'bg-rose-700', warn: 'bg-amber-700' }[kind];
+  const el = document.createElement('div');
+  el.className = `${color} pop text-white text-sm px-4 py-3 rounded-xl shadow-lg`;
+  el.textContent = msg;
+  document.getElementById('toasts').appendChild(el);
+  setTimeout(() => el.remove(), 3500);
+}
+
+// ---------- 未設定 ----------
+if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
+  $app.innerHTML = `
+    <div class="max-w-lg mx-auto p-6 mt-16 glass rounded-2xl">
+      <h1 class="text-2xl font-bold mb-3">⚙️ 尚未設定 Supabase</h1>
+      <p class="text-white/80 leading-relaxed">請打開 <code class="text-pink-300">index.html</code>，在最上方的設定區填入
+      <code class="text-pink-300">SUPABASE_URL</code> 與 <code class="text-pink-300">SUPABASE_ANON_KEY</code>，再重新部署。</p>
+    </div>`;
+  throw new Error('Supabase not configured');
+}
+
+const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+  realtime: { params: { eventsPerSecond: 20 } }
+});
+
+// ---------- 共用狀態 ----------
+const S = {
+  game: null, gifts: [], users: [], heat: [],
+  me: null, myBids: {}, balance: 100,
+  clockOffset: 0, loaded: false
+};
+const userName = id => (S.users.find(u => u.id === id) || {}).name || '？';
+const giftById = id => S.gifts.find(g => g.id === id);
+const serverNow = () => Date.now() + S.clockOffset;
+const secondsLeft = () => {
+  if (!S.game || S.game.status !== 'BIDDING' || !S.game.round_ends_at) return null;
+  return Math.max(0, Math.ceil((new Date(S.game.round_ends_at).getTime() - serverNow()) / 1000));
+};
+const fmtTime = s => s == null ? '--:--' : `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+
+async function syncClock() {
+  try {
+    const t0 = Date.now();
+    const { data, error } = await sb.rpc('server_now');
+    const t1 = Date.now();
+    if (!error && data) S.clockOffset = new Date(data).getTime() - (t0 + t1) / 2;
+  } catch (_) {}
+}
+
+async function fetchPublic() {
+  const giftCols = 'id,gift_number,clues,status,winner_user_id,winning_price,won_round,real_item,owner_name';
+  const reqs = [
+    sb.from('game_state').select('*').eq('id', 1).single(),
+    sb.from('gifts').select(giftCols).order('gift_number'),
+    sb.from('users').select('id,name,own_gift_number,won_gift_id').order('joined_at'),
+  ];
+  if (IS_HOST) reqs.push(sb.from('gift_heat').select('gift_id,top_amount,bidder_count'));
+  const res = await Promise.all(reqs);
+  const bad = res.find(r => r.error);
+  if (bad) throw bad.error;
+  S.game = res[0].data; S.gifts = res[1].data || []; S.users = res[2].data || [];
+  if (IS_HOST) S.heat = res[3].data || [];
+}
+
+// 即時同步：任何變動 → 合併成一次重抓
+let refreshTimer = null, refreshing = false, refreshAgain = false;
+function scheduleRefresh(delay = 250) {
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(refresh, delay);
+}
+async function refresh() {
+  if (refreshing) { refreshAgain = true; return; }
+  refreshing = true;
+  try {
+    await fetchPublic();
+    if (!IS_HOST && S.me) await loadGuestState();
+    S.loaded = true;
+    render();
+  } catch (e) {
+    console.error(e);
+  } finally {
+    refreshing = false;
+    if (refreshAgain) { refreshAgain = false; scheduleRefresh(50); }
+  }
+}
+function subscribeRealtime() {
+  const tables = IS_HOST ? ['game_state', 'gifts', 'users', 'gift_heat'] : ['game_state', 'gifts', 'users'];
+  let ch = sb.channel('party-' + Math.random().toString(36).slice(2));
+  tables.forEach(t => { ch = ch.on('postgres_changes', { event: '*', schema: 'public', table: t }, () => scheduleRefresh()); });
+  ch.subscribe(status => { if (status === 'SUBSCRIBED') scheduleRefresh(0); });
+  setInterval(() => scheduleRefresh(0), 15000);           // 保險：Realtime 斷線時仍會更新
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { syncClock(); scheduleRefresh(0); } });
+}
+
+// =====================================================================
+// 📱 賓客端
+// =====================================================================
+function saveSession(s) { localStorage.setItem(LS_KEY, JSON.stringify(s)); }
+function loadSession() { try { return JSON.parse(localStorage.getItem(LS_KEY)); } catch { return null; } }
+
+function applyGuestJson(j) {
+  const prevBids = S.myBids;
+  S.me = j.user;
+  S.myBids = Object.fromEntries((j.bids || []).map(b => [b.gift_id, b.amount]));
+  S.balance = j.balance;
+  // 落選退錢通知
+  if (S.loaded) {
+    for (const [gid, amt] of Object.entries(prevBids)) {
+      if (S.myBids[gid] != null) continue;
+      const g = giftById(Number(gid));
+      if (g && g.status !== 'ACTIVE' && g.winner_user_id !== S.me.id && !S.me.won_gift_id) {
+        toast(`#${g.gift_number} 被搶走了，你的 $${amt} 已退回`, 'warn');
+      }
+    }
+  }
+}
+
+async function loadGuestState() {
+  const sess = loadSession();
+  if (!sess) { S.me = null; return; }
+  const { data, error } = await sb.rpc('guest_state', { p_user: sess.id, p_pin: sess.pin });
+  if (error) {                       // 例如主持重置了遊戲
+    S.me = null; S.myBids = {};
+    saveSession({ name: sess.name, pin: sess.pin, gift: sess.gift });
+    return;
+  }
+  applyGuestJson(data);
+}
+
+async function doJoin(ev) {
+  ev.preventDefault();
+  const f = ev.target;
+  const el = f.elements;
+  const name = el.namedItem('name').value.trim(), pin = el.namedItem('pin').value.trim(), gift = parseInt(el.namedItem('gift').value, 10);
+  if (!name) return toast('請輸入名字', 'err');
+  if (!/^\d{4}$/.test(pin)) return toast('PIN 要 4 位數字', 'err');
+  if (!Number.isInteger(gift)) return toast('請輸入你帶來的禮物編號', 'err');
+  const btn = f.querySelector('button'); btn.disabled = true;
+  const { data, error } = await sb.rpc('join_game', { p_name: name, p_pin: pin, p_gift_number: gift });
+  btn.disabled = false;
+  if (error) return toast(error.message, 'err');
+  saveSession({ id: data.user.id, name: data.user.name, pin, gift: data.user.own_gift_number });
+  applyGuestJson(data);
+  toast(`歡迎 ${data.user.name}！`, 'ok');
+  render();
+}
+
+let bidSeq = 0;
+async function doBid(giftId, delta, allIn = false) {
+  const sess = loadSession();
+  if (!sess || !sess.id) return;
+  const seq = ++bidSeq;
+  const { data, error } = await sb.rpc('place_bid', {
+    p_user: sess.id, p_pin: sess.pin, p_gift_id: giftId, p_delta: delta, p_all_in: allIn
+  });
+  if (error) { toast(error.message, 'err'); return; }
+  if (seq === bidSeq) { applyGuestJson(data); render(); }
+}
+
+function logout() {
+  if (!confirm('登出後可用同一個名字和 PIN 重新登入。確定？')) return;
+  const s = loadSession() || {};
+  saveSession({ name: s.name, pin: '', gift: s.gift });
+  S.me = null; render();
+}
+
+function renderGuestLogin() {
+  const s = loadSession() || {};
+  const st = S.game ? S.game.status : 'WAITING';
+  $app.innerHTML = `
+  <div class="max-w-md mx-auto px-5 pt-10 pb-24">
+    <div class="text-center mb-8">
+      <div class="text-6xl mb-2">🎁</div>
+      <h1 class="text-3xl font-black bg-gradient-to-r from-pink-400 via-fuchsia-400 to-amber-300 bg-clip-text text-transparent">劇透暗標交換禮物</h1>
+      <p class="text-white/60 mt-2">每人 $100 籌碼・看 3 個劇透字搶禮物</p>
+    </div>
+    ${st === 'REVEAL' ? `<div class="glass rounded-xl p-4 mb-4 text-amber-200">遊戲已揭曉。已入場的賓客可用原本的名字和 PIN 登入查看結果。</div>` : ''}
+    <form id="joinForm" class="glass rounded-2xl p-5 space-y-4">
+      <label class="block">
+        <span class="text-sm text-white/70">名字</span>
+        <input name="name" maxlength="20" autocomplete="nickname" value="${esc(s.name || '')}"
+          class="mt-1 w-full rounded-xl bg-black/40 border border-white/15 px-4 py-3 text-lg focus:outline-none focus:border-pink-400" placeholder="例如：阿明">
+      </label>
+      <label class="block">
+        <span class="text-sm text-white/70">自訂 4 位數 PIN（斷線重連用，請記住）</span>
+        <input name="pin" inputmode="numeric" pattern="\\d{4}" maxlength="4" value="${esc(s.pin || '')}"
+          class="mt-1 w-full rounded-xl bg-black/40 border border-white/15 px-4 py-3 text-lg tracking-[0.5em] focus:outline-none focus:border-pink-400" placeholder="••••">
+      </label>
+      <label class="block">
+        <span class="text-sm text-white/70">你帶來的禮物編號（不可投自己的）</span>
+        <input name="gift" inputmode="numeric" value="${esc(s.gift ?? '')}"
+          class="mt-1 w-full rounded-xl bg-black/40 border border-white/15 px-4 py-3 text-lg focus:outline-none focus:border-pink-400" placeholder="例如：17">
+      </label>
+      <button class="no-tap w-full py-4 rounded-xl text-lg font-bold bg-gradient-to-r from-pink-500 to-fuchsia-600 active:scale-[.98] disabled:opacity-50">入場 / 重新連線</button>
+    </form>
+  </div>`;
+  document.getElementById('joinForm').addEventListener('submit', doJoin);
+}
+
+function guestHeader() {
+  const g = S.game, st = g.status, left = secondsLeft();
+  return `
+  <div class="sticky top-0 z-30 bg-black/70 backdrop-blur border-b border-white/10">
+    <div class="max-w-md mx-auto px-4 py-3 flex items-center gap-3">
+      <div class="flex-1 min-w-0">
+        <div class="font-bold truncate">👤 ${esc(S.me.name)}</div>
+        <div class="text-xs text-white/60">第 ${g.current_round} 輪 ・
+          <span class="inline-block px-2 rounded-full text-white ${STATUS_COLOR[st]}">${STATUS_LABEL[st]}</span></div>
+      </div>
+      <div class="text-center">
+        <div id="g-timer" class="font-mono text-2xl font-black ${left != null && left <= 15 ? 'text-rose-400' : ''}">${fmtTime(left)}</div>
+      </div>
+      <div class="text-right">
+        <div class="text-xs text-white/60">剩餘籌碼</div>
+        <div class="text-2xl font-black text-amber-300">$${S.balance}</div>
+      </div>
+    </div>
+  </div>`;
+}
+
+function tieBannerForGuest() {
+  const g = S.game;
+  if (g.status !== 'TIE_BREAK') return '';
+  const gift = giftById(g.tie_break_gift_id);
+  const mine = (g.tie_break_user_ids || []).includes(S.me.id);
+  const names = (g.tie_break_user_ids || []).map(userName).map(esc).join(' vs ');
+  return `<div class="${mine ? 'bg-rose-600 pulse-ring' : 'bg-rose-900/70'} rounded-2xl p-4 mb-4 pop">
+    <div class="text-lg font-black">⚔️ ${mine ? '你在決鬥中！請和對手原位包剪揼' : '撞價決鬥中'}</div>
+    <div class="text-sm mt-1">#${gift ? gift.gift_number : '?'} ・ $${g.tie_break_price} ・ ${names}</div>
+  </div>`;
+}
+
+function renderGuestWon() {
+  const g = giftById(S.me.won_gift_id);
+  const reveal = S.game.status === 'REVEAL';
+  const penalty = g && g.status === 'PENALTY';
+  return `
+  <div class="glass rounded-3xl p-6 text-center pop ${penalty ? 'border-amber-500/50' : 'border-emerald-400/40'}">
+    <div class="text-6xl mb-2">${penalty ? '💀' : '🎉'}</div>
+    <div class="text-xl font-black">${penalty ? '懲罰區分配給你' : '恭喜你搶到了！'}</div>
+    <div class="text-5xl font-black mt-3 text-amber-300">#${g ? g.gift_number : '?'}</div>
+    <div class="mt-3 flex flex-wrap justify-center gap-2">${clueChips(g && g.clues, 'text-base')}</div>
+    <div class="mt-4 text-white/70">${penalty ? '成交價 $0' : `第 ${g.won_round} 輪 ・ 成交價 <b class="text-white">$${g.winning_price}</b>`}</div>
+    ${reveal && g ? `
+      <div class="mt-6 rounded-2xl bg-gradient-to-br from-fuchsia-600 to-pink-600 p-5 pop">
+        <div class="text-sm text-white/80">🎁 真相揭曉</div>
+        <div class="text-2xl font-black mt-1">${esc(g.real_item)}</div>
+        ${g.owner_name ? `<div class="text-sm text-white/80 mt-2">送禮人：${esc(g.owner_name)}</div>` : ''}
+      </div>` : `<div class="mt-6 text-white/50 text-sm">等主持「同步拆禮」揭曉真相…</div>`}
+  </div>`;
+}
+
+function renderGuestGiftCard(g) {
+  const own = g.gift_number === S.me.own_gift_number;
+  const my = S.myBids[g.id] || 0;
+  const left = secondsLeft();
+  const canBid = S.game.status === 'BIDDING' && left > 0 && !own;
+  const btn = (label, cls, onclick, disabled) =>
+    `<button class="no-tap flex-1 py-3 rounded-xl font-bold text-base ${cls} active:scale-95 disabled:opacity-30 disabled:active:scale-100"
+       ${disabled ? 'disabled' : ''} onclick="${onclick}">${label}</button>`;
+  return `
+  <div class="glass rounded-2xl p-4 ${my > 0 ? 'ring-2 ring-amber-400/70' : ''}">
+    <div class="flex items-start gap-3">
+      <div class="text-3xl font-black text-pink-300 w-14 shrink-0">#${g.gift_number}</div>
+      <div class="flex-1 flex flex-wrap gap-1.5">${clueChips(g.clues)}</div>
+      <div class="text-right shrink-0">
+        ${own ? `<div class="text-xs px-2 py-1 rounded bg-slate-700">你帶來的<br>不可自投</div>`
+              : `<div class="text-xs text-white/50">我的出價</div><div class="text-2xl font-black ${my ? 'text-amber-300' : 'text-white/30'}">$${my}</div>`}
+      </div>
+    </div>
+    ${own ? '' : `
+    <div class="flex gap-2 mt-3">
+      ${btn('−10', 'bg-slate-700', `doBid(${g.id},-10)`, !canBid || my <= 0)}
+      ${btn('−5', 'bg-slate-700', `doBid(${g.id},-5)`, !canBid || my <= 0)}
+      ${btn('+5', 'bg-fuchsia-700', `doBid(${g.id},5)`, !canBid || S.balance < 5)}
+      ${btn('+10', 'bg-pink-600', `doBid(${g.id},10)`, !canBid || S.balance < 10)}
+      ${btn('All-in', 'bg-amber-500 text-black', `doBid(${g.id},0,true)`, !canBid || S.balance <= 0)}
+    </div>
+    ${my > 0 && canBid ? `<button class="no-tap mt-2 text-xs text-white/50 underline" onclick="doBid(${g.id},-100)">撤回這份的出價</button>` : ''}`}
+  </div>`;
+}
+
+function renderGuest() {
+  if (!S.me) return renderGuestLogin();
+  const g = S.game;
+  let body;
+  if (S.me.won_gift_id) {
+    body = renderGuestWon();
+  } else if (g.status === 'REVEAL') {
+    body = `<div class="glass rounded-2xl p-6 text-center">😅 禮物已全部分完，這次沒有分到禮物。請找主持人。</div>`;
+  } else {
+    const active = S.gifts.filter(x => x.status === 'ACTIVE');
+    const locked = S.gifts.filter(x => x.status === 'LOCKED').sort((a, b) => b.won_round - a.won_round);
+    const hint = {
+      WAITING: '等待主持開始下一輪。你可以先看劇透字，已出的價會保留到下一輪。',
+      BIDDING: '暗標進行中：別人看不到你的出價。倒數結束時，全場最高價的 5 份會被鎖定。',
+      TIE_BREAK: '有人撞價，主持處理決鬥中，暫停出價。',
+      PENALTY_READY: '競投結束！等主持分配懲罰區並同步拆禮。'
+    }[g.status] || '';
+    body = `
+      ${tieBannerForGuest()}
+      <div class="text-sm text-white/60 mb-3">${hint}</div>
+      <div class="space-y-3">${active.map(renderGuestGiftCard).join('') || '<div class="text-white/50">沒有可競投的禮物</div>'}</div>
+      ${locked.length ? `
+      <details class="mt-6 glass rounded-2xl p-4">
+        <summary class="cursor-pointer text-white/70">🔒 已被搶走（${locked.length}）</summary>
+        <div class="mt-3 space-y-1 text-sm">${locked.map(x =>
+          `<div class="flex justify-between"><span>#${x.gift_number} ${esc(userName(x.winner_user_id))}</span><span class="text-amber-300">$${x.winning_price}</span></div>`).join('')}</div>
+      </details>` : ''}`;
+  }
+  $app.innerHTML = `${guestHeader()}
+    <div class="max-w-md mx-auto px-4 pt-4 pb-28">${body}
+      <div class="text-center mt-8"><button class="text-xs text-white/40 underline" onclick="logout()">登出</button></div>
+    </div>`;
+}
+
+// =====================================================================
+// 📺 主持大電視端
+// =====================================================================
+let hostBusy = false;
+async function hostCall(fn, args = {}, okMsg) {
+  if (hostBusy) return;
+  hostBusy = true; render();
+  const { data, error } = await sb.rpc(fn, { p_key: HOST_KEY, ...args });
+  hostBusy = false;
+  if (error) { toast(error.message, 'err'); render(); return null; }
+  if (okMsg) toast(typeof okMsg === 'function' ? okMsg(data) : okMsg, 'ok');
+  await refresh();
+  return data;
+}
+const hostStart  = () => hostCall('start_round', { p_seconds: ROUND_SECONDS }, `第 ${S.game.current_round} 輪開始！`);
+const hostSettle = () => hostCall('settle_round', {}, d => d && d.result === 'TIE_BREAK' ? '⚔️ 撞價！請主持決鬥' : `本輪鎖定完成`);
+const hostTie    = uid => hostCall('resolve_tie', { p_winner: uid }, `${userName(uid)} 勝出！`);
+const hostPenalty = () => {
+  if (!confirm('分配懲罰區並同步揭曉全部禮物真相？此步驟無法復原。')) return;
+  hostCall('assign_penalty', {}, d => d && d.self_match ? '已揭曉（剩餘組合無法避開自抽）' : '💀 懲罰區已分配，全場揭曉！');
+};
+const hostReset = () => {
+  if (!confirm('重置遊戲會清除所有賓客、出價與結果，並從 gift_catalog 重新載入禮物。確定？')) return;
+  if (prompt('請輸入 RESET 確認') !== 'RESET') return;
+  hostCall('reset_game', {}, '遊戲已重置');
+};
+
+// 倒數歸零自動結算（伺服器端會拒收截標後的出價，所以多一台大電視重複觸發也無害）
+let autoSettledFor = null;
+function maybeAutoSettle() {
+  if (!AUTO_SETTLE || !S.game || S.game.status !== 'BIDDING') return;
+  const endsAt = S.game.round_ends_at;
+  if (autoSettledFor === endsAt) return;
+  if (new Date(endsAt).getTime() + 1500 <= serverNow()) {
+    autoSettledFor = endsAt;
+    hostCall('settle_round', {}, d => d && d.result === 'TIE_BREAK' ? '⚔️ 撞價！請主持決鬥' : '時間到，本輪已結算');
+  }
+}
+
+function renderQr() {
+  const box = document.getElementById('qrcode');
+  if (!box || box.dataset.done) return;
+  const url = location.origin + location.pathname;
+  if (window.QRCode) new QRCode(box, { text: url, width: 150, height: 150, correctLevel: QRCode.CorrectLevel.M });
+  box.dataset.done = '1';
+}
+
+function renderHost() {
+  const g = S.game, st = g.status, left = secondsLeft();
+  const guests = S.users.length;
+  const active = S.gifts.filter(x => x.status === 'ACTIVE');
+  const heatMap = Object.fromEntries(S.heat.map(h => [h.gift_id, h]));
+  const hot = active.map(x => ({ ...x, h: heatMap[x.id] || { top_amount: 0, bidder_count: 0 } }))
+    .sort((a, b) => b.h.top_amount - a.h.top_amount || b.h.bidder_count - a.h.bidder_count || a.gift_number - b.gift_number);
+  const won = S.gifts.filter(x => ['LOCKED', 'PENALTY'].includes(x.status))
+    .sort((a, b) => (a.status === 'PENALTY') - (b.status === 'PENALTY') || (b.won_round || 0) - (a.won_round || 0) || a.gift_number - b.gift_number);
+  const leftover = S.gifts.filter(x => x.status === 'LEFTOVER');
+  const reveal = st === 'REVEAL';
+  const B = (label, onclick, enabled, cls) =>
+    `<button class="px-5 py-3 rounded-xl font-bold text-lg ${cls} disabled:opacity-25" ${enabled && !hostBusy ? '' : 'disabled'} onclick="${onclick}">${label}</button>`;
+
+  let tie = '';
+  if (st === 'TIE_BREAK') {
+    const tg = giftById(g.tie_break_gift_id);
+    tie = `
+    <div class="mt-5 rounded-3xl bg-gradient-to-r from-rose-700 to-red-600 p-6 pulse-ring pop">
+      <div class="flex flex-wrap items-center gap-6">
+        <div class="text-5xl">⚔️</div>
+        <div class="flex-1">
+          <div class="text-3xl font-black">原位包剪揼決鬥！</div>
+          <div class="text-xl mt-1">#${tg ? tg.gift_number : '?'} ・ 撞價 <b>$${g.tie_break_price}</b></div>
+          <div class="mt-2 flex flex-wrap gap-2">${clueChips(tg && tg.clues, 'text-lg')}</div>
+        </div>
+      </div>
+      <div class="mt-4 text-white/80">點選現場勝出者：</div>
+      <div class="mt-2 flex flex-wrap gap-3">${(g.tie_break_user_ids || []).map(uid =>
+        `<button class="px-6 py-4 rounded-2xl bg-white text-rose-700 text-2xl font-black hover:scale-105 transition disabled:opacity-40" ${hostBusy ? 'disabled' : ''}
+           onclick="hostTie('${uid}')">${esc(userName(uid))}</button>`).join('')}</div>
+    </div>`;
+  }
+
+  $app.innerHTML = `
+  <div class="max-w-[1600px] mx-auto p-6">
+    <div class="glass rounded-3xl p-5 flex flex-wrap items-center gap-8">
+      <div>
+        <div class="text-white/60 text-sm">🎁 劇透暗標交換禮物</div>
+        <div class="text-4xl font-black">第 ${g.current_round} 輪</div>
+        <span class="inline-block mt-1 px-3 py-0.5 rounded-full text-sm ${STATUS_COLOR[st]}">${STATUS_LABEL[st]}</span>
+      </div>
+      <div class="text-center"><div class="text-white/60 text-sm">已入場</div><div class="text-5xl font-black">${guests}</div></div>
+      <div class="text-center"><div class="text-white/60 text-sm">剩餘禮物</div><div class="text-5xl font-black">${active.length}</div></div>
+      <div class="flex-1 text-center">
+        <div class="text-white/60 text-sm">倒數</div>
+        <div id="h-timer" class="font-mono text-8xl font-black leading-none ${left != null && left <= 15 ? 'text-rose-400' : 'text-amber-300'}">${fmtTime(left)}</div>
+      </div>
+      <div class="flex items-center gap-3">
+        <div id="qrcode" class="shrink-0"></div>
+        <div class="text-sm text-white/60 max-w-[140px]">掃碼入場<br><span class="text-white/40 break-all text-xs">${esc(location.host + location.pathname)}</span></div>
+      </div>
+    </div>
+
+    <div class="mt-4 flex flex-wrap gap-3">
+      ${B(`▶️ 開始第 ${g.current_round} 輪（${Math.round(ROUND_SECONDS / 60 * 10) / 10} 分鐘）`, 'hostStart()', st === 'WAITING' && active.length > 5, 'bg-emerald-600')}
+      ${B('⚡ 結束本輪並結算（鎖定最熱門 5 份）', 'hostSettle()', st === 'BIDDING', 'bg-pink-600')}
+      ${B('💀 分配最後懲罰區 & 同步拆禮', 'hostPenalty()', st === 'PENALTY_READY' || (st === 'WAITING' && active.length <= 5), 'bg-amber-500 text-black')}
+      <div class="flex-1"></div>
+      ${B('🔄 重置遊戲', 'hostReset()', true, 'bg-slate-700 text-base')}
+    </div>
+    ${tie}
+
+    <div class="mt-5 grid grid-cols-1 lg:grid-cols-2 gap-5">
+      <div class="glass rounded-3xl p-5">
+        <div class="text-2xl font-black mb-3">🔥 實時競投熱度榜 <span class="text-sm text-white/50 font-normal">暗標：只顯示最高價與人數</span></div>
+        <div class="space-y-2 max-h-[62vh] overflow-auto pr-1">
+          ${hot.map((x, i) => `
+          <div class="flex items-center gap-4 rounded-2xl px-4 py-3 ${x.h.top_amount ? (i < 5 && st === 'BIDDING' ? 'bg-pink-600/30 border border-pink-400/40' : 'bg-white/5') : 'bg-white/[0.02] opacity-60'}">
+            <div class="text-3xl font-black text-pink-300 w-16">#${x.gift_number}</div>
+            <div class="flex-1 flex flex-wrap gap-1.5">${clueChips(x.clues, 'text-base')}</div>
+            <div class="text-right w-24"><div class="text-3xl font-black text-amber-300">$${x.h.top_amount}</div></div>
+            <div class="text-right w-16 text-xl">👥 ${x.h.bidder_count}</div>
+          </div>`).join('') || '<div class="text-white/50">沒有競投中的禮物</div>'}
+        </div>
+      </div>
+
+      <div class="glass rounded-3xl p-5">
+        <div class="text-2xl font-black mb-3">🏆 已鎖定得主牆 <span class="text-sm text-white/50 font-normal">${won.length} 份</span></div>
+        <div class="space-y-2 max-h-[62vh] overflow-auto pr-1">
+          ${won.map(x => `
+          <div class="rounded-2xl px-4 py-3 ${x.status === 'PENALTY' ? 'bg-amber-500/15 border border-amber-400/30' : 'bg-emerald-500/10 border border-emerald-400/20'} pop">
+            <div class="flex items-center gap-4">
+              <div class="text-3xl font-black ${x.status === 'PENALTY' ? 'text-amber-300' : 'text-emerald-300'} w-16">#${x.gift_number}</div>
+              <div class="flex-1">
+                <div class="text-xl font-bold">${x.status === 'PENALTY' ? '💀 ' : ''}${esc(userName(x.winner_user_id))}</div>
+                <div class="flex flex-wrap gap-1.5 mt-1">${clueChips(x.clues)}</div>
+              </div>
+              <div class="text-right">
+                <div class="text-2xl font-black">$${x.winning_price ?? 0}</div>
+                <div class="text-xs text-white/50">${x.status === 'PENALTY' ? '懲罰區' : `第 ${x.won_round} 輪`}</div>
+              </div>
+            </div>
+            ${reveal ? `<div class="mt-2 rounded-xl bg-gradient-to-r from-fuchsia-600/60 to-pink-600/60 px-3 py-2 text-lg font-bold">🎁 ${esc(x.real_item)}${x.owner_name ? `<span class="text-sm font-normal text-white/80">（${esc(x.owner_name)} 送）</span>` : ''}</div>` : ''}
+          </div>`).join('') || '<div class="text-white/50">尚未有得主</div>'}
+          ${reveal && leftover.length ? `<div class="mt-4 text-white/60">沒人分到的禮物：</div>${leftover.map(x =>
+            `<div class="rounded-xl bg-white/5 px-4 py-2">#${x.gift_number} ${clueChips(x.clues)} → 🎁 ${esc(x.real_item)}</div>`).join('')}` : ''}
+        </div>
+      </div>
+    </div>
+  </div>`;
+  renderQr();
+}
+
+// =====================================================================
+function render() {
+  if (!S.game) { $app.innerHTML = `<div class="text-center mt-32 text-white/60">連線中…</div>`; return; }
+  IS_HOST ? renderHost() : renderGuest();
+}
+
+// 每秒只更新倒數數字；歸零時整頁重繪以停用按鈕
+let lastLeft = null;
+setInterval(() => {
+  if (!S.game) return;
+  const left = secondsLeft();
+  const el = document.getElementById(IS_HOST ? 'h-timer' : 'g-timer');
+  if (el) {
+    el.textContent = fmtTime(left);
+    el.classList.toggle('text-rose-400', left != null && left <= 15);
+  }
+  if (lastLeft !== null && lastLeft > 0 && left === 0) render();
+  lastLeft = left;
+  if (IS_HOST) maybeAutoSettle();
+}, 1000);
+
+(async function init() {
+  render();
+  await syncClock();
+  try { await fetchPublic(); } catch (e) { $app.innerHTML = `<div class="max-w-md mx-auto mt-24 glass rounded-2xl p-6">❌ 無法連線資料庫：${esc(e.message)}<br><span class="text-white/60 text-sm">請確認已執行 supabase_setup.sql，以及 URL / anon key 是否正確。</span></div>`; return; }
+  if (!IS_HOST) await loadGuestState();
+  S.loaded = true;
+  render();
+  subscribeRealtime();
+})();
+</script>
+</body>
+</html>
