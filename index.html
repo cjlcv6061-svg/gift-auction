@@ -43,7 +43,7 @@ const STATUS_COLOR = {
   WAITING: 'bg-slate-600', BIDDING: 'bg-emerald-500', TIE_BREAK: 'bg-rose-600',
   PENALTY_READY: 'bg-amber-500', REVEAL: 'bg-fuchsia-600'
 };
-const LS_KEY = 'prize_session_v2';
+const LS_KEY = 'prize_session_v3';
 const IS_HOST = new URLSearchParams(location.search).get('host') === HOST_KEY;
 const $app = document.getElementById('app');
 
@@ -75,10 +75,10 @@ const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { realtime: { 
 // ---------- 共用狀態 ----------
 const S = {
   game: null, gifts: [], users: [], heat: [],
-  me: null, ownGift: null, myBids: {}, balance: 100,
+  me: null, ownGift: null, wonFrom: null, myBids: {}, balance: 100,
   clockOffset: 0, loaded: false
 };
-const UI = { loginMode: null, editing: false, busy: false, viewKey: null };
+const UI = { view: 'landing', pinFor: null, editing: false, busy: false, viewKey: null };
 const userName = id => (S.users.find(u => u.id === id) || {}).name || '？';
 const giftById = id => S.gifts.find(g => g.id === id);
 const serverNow = () => Date.now() + S.clockOffset;
@@ -120,7 +120,7 @@ async function refresh() {
   refreshing = true;
   try {
     await fetchPublic();
-    if (!IS_HOST && S.me) await loadGuestState();
+    if (!IS_HOST && UI.view === 'bid') await loadGuestState();
     S.loaded = true;
     render();
   } catch (e) { console.error(e); }
@@ -183,14 +183,28 @@ function bindPhotoPreview(inputId, imgId) {
 }
 
 // =====================================================================
-// 📱 賓客端
+// 📱 賓客端：首頁（禮物總覽＋名字）→ 點自己名字 → 競投頁
 // =====================================================================
-function saveSession(s) { localStorage.setItem(LS_KEY, JSON.stringify(s)); }
-function loadSession() { try { return JSON.parse(localStorage.getItem(LS_KEY)); } catch { return null; } }
+// 本機可記住多位賓客（例如一部手機幫家人登記）：{ sessions: { userId: {name, pin} }, current }
+function loadStore() {
+  try { const s = JSON.parse(localStorage.getItem(LS_KEY)); if (s && s.sessions) return s; } catch (_) {}
+  return { sessions: {}, current: null };
+}
+function saveStore(s) { localStorage.setItem(LS_KEY, JSON.stringify(s)); }
+function currentSession() {
+  const st = loadStore();
+  return st.current && st.sessions[st.current] ? { id: st.current, ...st.sessions[st.current] } : null;
+}
+function rememberSession(id, name, pin) {
+  const st = loadStore(); st.sessions[id] = { name, pin }; st.current = id; saveStore(st);
+}
+function forgetSession(id) {
+  const st = loadStore(); delete st.sessions[id]; if (st.current === id) st.current = null; saveStore(st);
+}
 
 function applyGuestJson(j) {
-  const prevBids = S.myBids;
-  S.me = j.user; S.ownGift = j.own_gift;
+  const prevBids = S.me && j.user && S.me.id === j.user.id ? S.myBids : {};
+  S.me = j.user; S.ownGift = j.own_gift; S.wonFrom = j.won_from || null;
   S.myBids = Object.fromEntries((j.bids || []).map(b => [b.gift_id, b.amount]));
   S.balance = j.balance;
   if (S.loaded) {
@@ -205,20 +219,48 @@ function applyGuestJson(j) {
 }
 
 async function loadGuestState() {
-  const sess = loadSession();
-  if (!sess || !sess.id) { S.me = null; return; }
+  const sess = currentSession();
+  if (!sess) { S.me = null; return false; }
   const { data, error } = await sb.rpc('guest_state', { p_user: sess.id, p_pin: sess.pin });
-  if (error) {                       // 例如主持清空了全部
+  if (error) {                         // 例如主持清空了全部
+    forgetSession(sess.id);
     S.me = null; S.ownGift = null; S.myBids = {};
-    saveSession({ name: sess.name });
-    return;
+    if (UI.view === 'bid') { UI.view = 'landing'; UI.viewKey = null; }
+    return false;
   }
   applyGuestJson(data);
+  return true;
 }
 
-function readClues(f) {
-  return [1, 2, 3].map(i => f.elements.namedItem('clue' + i).value.trim());
+function goLanding() { UI.view = 'landing'; UI.pinFor = null; UI.editing = false; UI.viewKey = null; render(); }
+function goRegister() { UI.view = 'register'; UI.viewKey = null; render(); }
+
+// 點名字：本機記得就直接進，否則問 PIN
+async function enterAs(id) {
+  const st = loadStore();
+  if (st.sessions[id]) {
+    st.current = id; saveStore(st);
+    if (await loadGuestState()) { UI.view = 'bid'; UI.pinFor = null; UI.viewKey = null; render(); window.scrollTo(0, 0); return; }
+  }
+  UI.pinFor = id; UI.viewKey = null; render();
+  const inp = document.querySelector('#pinForm input'); if (inp) inp.focus();
 }
+function cancelPin() { UI.pinFor = null; UI.viewKey = null; render(); }
+
+async function doPin(ev) {
+  ev.preventDefault();
+  const pin = ev.target.elements.namedItem('pin').value.trim();
+  const u = S.users.find(x => x.id === UI.pinFor);
+  if (!u) return cancelPin();
+  if (!/^\d{4}$/.test(pin)) return toast('PIN 要 4 位數字', 'err');
+  const { data, error } = await sb.rpc('login_guest', { p_name: u.name, p_pin: pin });
+  if (error || !data || data.user.id !== u.id) return toast('PIN 不正確', 'err');
+  rememberSession(u.id, u.name, pin);
+  applyGuestJson(data);
+  UI.view = 'bid'; UI.pinFor = null; UI.viewKey = null; render(); window.scrollTo(0, 0);
+}
+
+function readClues(f) { return [1, 2, 3].map(i => f.elements.namedItem('clue' + i).value.trim()); }
 
 async function doRegister(ev) {
   ev.preventDefault();
@@ -238,34 +280,23 @@ async function doRegister(ev) {
     btn.textContent = '登記中…';
     const { data, error } = await sb.rpc('register_guest', { p_name: name, p_pin: pin, p_clues: clues, p_photo_path: path });
     if (error) throw new Error(error.message);
-    saveSession({ id: data.user.id, name: data.user.name, pin });
+    rememberSession(data.user.id, data.user.name, pin);
     applyGuestJson(data);
-    toast(`登記完成！你的禮物是 #${data.own_gift ? data.own_gift.gift_number : '?'}`, 'ok');
-    UI.viewKey = null; render();
+    toast(`登記完成！你的禮物是 #${data.own_gift ? data.own_gift.gift_number : '?'}。之後點你的名字就能進競投頁`, 'ok');
+    UI.view = 'landing'; UI.viewKey = null;
+    await refresh();
+    window.scrollTo(0, 0);
   } catch (e) {
     toast(e.message, 'err');
   } finally {
-    UI.busy = false; btn.disabled = false; btn.textContent = '登記入場';
+    UI.busy = false; btn.disabled = false; btn.textContent = '完成登記';
   }
-}
-
-async function doLogin(ev) {
-  ev.preventDefault();
-  const el = ev.target.elements;
-  const name = el.namedItem('name').value.trim(), pin = el.namedItem('pin').value.trim();
-  if (!name || !/^\d{4}$/.test(pin)) return toast('請輸入名字和 4 位數 PIN', 'err');
-  const { data, error } = await sb.rpc('login_guest', { p_name: name, p_pin: pin });
-  if (error) return toast(error.message, 'err');
-  saveSession({ id: data.user.id, name: data.user.name, pin });
-  applyGuestJson(data);
-  toast(`歡迎回來，${data.user.name}`, 'ok');
-  UI.viewKey = null; render();
 }
 
 async function doEditGift(ev) {
   ev.preventDefault();
   if (UI.busy) return;
-  const f = ev.target, sess = loadSession();
+  const f = ev.target, sess = currentSession();
   const file = f.elements.namedItem('photo').files[0];
   const clues = readClues(f);
   if (clues.some(c => !c)) return toast('3 個劇透字都要填', 'err');
@@ -287,83 +318,128 @@ async function doEditGift(ev) {
 }
 function startEdit() { UI.editing = true; UI.viewKey = null; render(); }
 function cancelEdit() { UI.editing = false; UI.viewKey = null; render(); }
-function setLoginMode(m) { UI.loginMode = m; UI.viewKey = null; render(); }
 
 let bidSeq = 0;
 async function doBid(giftId, delta, allIn = false) {
-  const sess = loadSession();
-  if (!sess || !sess.id) return;
+  const sess = currentSession();
+  if (!sess) return;
   const seq = ++bidSeq;
   const { data, error } = await sb.rpc('place_bid', { p_user: sess.id, p_pin: sess.pin, p_gift_id: giftId, p_delta: delta, p_all_in: allIn });
   if (error) { toast(error.message, 'err'); return; }
   if (seq === bidSeq) { applyGuestJson(data); render(); }
 }
 
-function logout() {
-  if (!confirm('登出後可用同一個名字和 PIN 重新登入。確定？')) return;
-  const s = loadSession() || {};
-  saveSession({ name: s.name });
-  S.me = null; UI.loginMode = 'login'; UI.viewKey = null; render();
+function forgetMe() {
+  if (!S.me || !confirm(`讓這部手機忘記「${S.me.name}」？之後要用 PIN 才能再進入。`)) return;
+  forgetSession(S.me.id); S.me = null; goLanding();
 }
 
 const clueInputs = (vals = []) => [1, 2, 3].map(i =>
   `<input name="clue${i}" maxlength="12" value="${esc(vals[i - 1] || '')}" class="inp" placeholder="劇透字 ${i}">`).join('');
 
-function renderGuestLogin() {
-  const open = regOpen();
-  const mode = open ? (UI.loginMode || 'register') : 'login';
-  const key = `login:${mode}:${open}:${S.game.status === 'REVEAL'}`;
-  if (UI.viewKey === key) return;                 // 表單填寫中不要重繪
-  UI.viewKey = key;
-  const s = loadSession() || {};
-  const tab = (m, label) => `<button type="button" onclick="setLoginMode('${m}')"
-      class="flex-1 py-2 rounded-xl font-bold ${mode === m ? 'bg-pink-600' : 'bg-white/5 text-white/60'}">${label}</button>`;
-  const regForm = `
+function statusText() {
+  const g = S.game;
+  if (regOpen()) return `登記中・${S.gifts.length} / ${g.max_gifts} 份`;
+  return `第 ${g.current_round} 輪・${STATUS_LABEL[g.status]}`;
+}
+function roundTargetText() {
+  const g = S.game, active = S.gifts.filter(x => x.status === 'ACTIVE').length;
+  if (['BIDDING', 'TIE_BREAK'].includes(g.status)) return `本輪決出 ${g.round_target} 份`;
+  if (g.status === 'WAITING' && active > 5) return `下一輪決出 ${Math.min(5, active - 5)} 份`;
+  return '';
+}
+
+// ---------- 首頁 ----------
+function renderLanding() {
+  const key = UI.pinFor ? `landing-pin:${UI.pinFor}` : null;
+  if (key && UI.viewKey === key) return;          // PIN 輸入中不要重繪
+  UI.viewKey = key || 'landing';
+  const g = S.game, left = secondsLeft();
+  const stored = loadStore().sessions;
+  const pinUser = UI.pinFor && S.users.find(u => u.id === UI.pinFor);
+  const names = S.users.map(u => `
+    <button class="no-tap px-4 py-2 rounded-full text-base font-bold active:scale-95
+      ${stored[u.id] ? 'bg-pink-600' : 'bg-white/10 border border-white/15'}" onclick="enterAs('${u.id}')">
+      ${u.won_gift_id ? '🎁 ' : ''}${esc(u.name)}</button>`).join('');
+  const badge = x => ({
+    LOCKED: `<span class="text-xs px-2 py-0.5 rounded bg-emerald-600">已得標</span>`,
+    PENALTY: `<span class="text-xs px-2 py-0.5 rounded bg-amber-600">懲罰區</span>`,
+    LEFTOVER: `<span class="text-xs px-2 py-0.5 rounded bg-slate-600">沒人分到</span>`
+  }[x.status] || '');
+  const gifts = S.gifts.map(x => `
+    <div class="glass rounded-2xl overflow-hidden ${x.status !== 'ACTIVE' ? 'opacity-60' : ''}">
+      ${photoImg(x, 'w-full aspect-square')}
+      <div class="p-2">
+        <div class="flex items-center justify-between"><span class="text-xl font-black text-pink-300">#${x.gift_number}</span>${badge(x)}</div>
+        <div class="flex flex-wrap gap-1 mt-1">${clueChips(x.clues, 'text-xs')}</div>
+      </div>
+    </div>`).join('');
+  $app.innerHTML = `
+  <div class="max-w-md mx-auto px-4 pt-8 pb-28">
+    <div class="text-center mb-5">
+      <div class="text-5xl mb-1">🎁</div>
+      <h1 class="text-3xl font-black bg-gradient-to-r from-pink-400 via-fuchsia-400 to-amber-300 bg-clip-text text-transparent">劇透暗標交換禮物</h1>
+      <div class="mt-2 text-white/70">${statusText()}</div>
+      ${left != null ? `<div id="g-timer" class="font-mono text-4xl font-black mt-1 ${left <= 15 ? 'text-rose-400' : 'text-amber-300'}">${fmtTime(left)}</div>` : ''}
+      ${roundTargetText() ? `<div class="text-sm text-white/50 mt-1">${roundTargetText()}</div>` : ''}
+    </div>
+    ${regOpen() ? `<button class="no-tap w-full py-4 mb-5 rounded-2xl text-lg font-bold bg-gradient-to-r from-pink-500 to-fuchsia-600 active:scale-[.98]" onclick="goRegister()">＋ 登記我的禮物</button>` : ''}
+    <div class="glass rounded-2xl p-4 mb-5">
+      <div class="font-bold mb-1">👥 點你的名字進入競投頁</div>
+      <div class="text-xs text-white/50 mb-3">粉紅色＝這部手機已記住，可直接進入</div>
+      ${pinUser ? `
+      <form id="pinForm" class="mb-3 rounded-xl bg-black/40 p-3 space-y-2">
+        <div>輸入「${esc(pinUser.name)}」的 PIN</div>
+        <input name="pin" inputmode="numeric" maxlength="4" class="inp tracking-[0.5em]" placeholder="••••">
+        <div class="flex gap-2">
+          <button type="submit" class="flex-1 py-3 rounded-xl font-bold bg-pink-600">進入</button>
+          <button type="button" onclick="cancelPin()" class="flex-1 py-3 rounded-xl font-bold bg-slate-700">取消</button>
+        </div>
+      </form>` : ''}
+      <div class="flex flex-wrap gap-2">${names || '<span class="text-white/50">還沒有人登記</span>'}</div>
+    </div>
+    <div class="font-bold mb-2">🎁 全部禮物（${S.gifts.length}）</div>
+    <div class="grid grid-cols-2 gap-3">${gifts || '<div class="text-white/50 col-span-2">還沒有禮物</div>'}</div>
+  </div>`;
+  const pf = document.getElementById('pinForm'); if (pf) pf.addEventListener('submit', doPin);
+}
+
+// ---------- 登記頁 ----------
+function renderRegister() {
+  if (!regOpen()) { UI.view = 'landing'; return renderLanding(); }
+  if (UI.viewKey === 'register') return;          // 填寫中不要重繪
+  UI.viewKey = 'register';
+  $app.innerHTML = `
+  <div class="max-w-md mx-auto px-5 pt-6 pb-24">
+    <button class="text-white/70 mb-4" onclick="goLanding()">← 回首頁</button>
+    <h1 class="text-2xl font-black mb-4">📝 登記我的禮物</h1>
     <form id="regForm" class="glass rounded-2xl p-5 space-y-4">
       <label class="block"><span class="text-sm text-white/70">名字</span>
-        <input name="name" maxlength="20" autocomplete="nickname" value="${esc(s.name || '')}" class="inp mt-1" placeholder="例如：阿明"></label>
-      <label class="block"><span class="text-sm text-white/70">自訂 4 位數 PIN（重新登入用，請記住）</span>
+        <input name="name" maxlength="20" autocomplete="nickname" class="inp mt-1" placeholder="例如：阿明"></label>
+      <label class="block"><span class="text-sm text-white/70">自訂 4 位數 PIN（換手機時用，請記住）</span>
         <input name="pin" inputmode="numeric" maxlength="4" class="inp mt-1 tracking-[0.5em]" placeholder="••••"></label>
       <label class="block"><span class="text-sm text-white/70">禮物包裝相片（會公開給所有人看）</span>
         <input id="regPhoto" name="photo" type="file" accept="image/*" class="mt-2 block w-full text-sm file:mr-3 file:rounded-lg file:border-0 file:bg-white/10 file:px-3 file:py-2 file:text-white">
         <img id="regPreview" class="hidden mt-3 w-full max-h-64 object-contain rounded-xl bg-black/30"></label>
       <div><span class="text-sm text-white/70">3 個劇透字（越誤導越好玩，每個最多 12 字）</span>
         <div class="mt-1 space-y-2">${clueInputs()}</div></div>
-      <button type="submit" class="no-tap w-full py-4 rounded-xl text-lg font-bold bg-gradient-to-r from-pink-500 to-fuchsia-600 active:scale-[.98] disabled:opacity-50">登記入場</button>
-    </form>`;
-  const loginForm = `
-    <form id="loginForm" class="glass rounded-2xl p-5 space-y-4">
-      <label class="block"><span class="text-sm text-white/70">名字</span>
-        <input name="name" maxlength="20" value="${esc(s.name || '')}" class="inp mt-1"></label>
-      <label class="block"><span class="text-sm text-white/70">PIN</span>
-        <input name="pin" inputmode="numeric" maxlength="4" class="inp mt-1 tracking-[0.5em]" placeholder="••••"></label>
-      <button type="submit" class="no-tap w-full py-4 rounded-xl text-lg font-bold bg-gradient-to-r from-pink-500 to-fuchsia-600 active:scale-[.98]">重新登入</button>
-    </form>`;
-  $app.innerHTML = `
-  <div class="max-w-md mx-auto px-5 pt-10 pb-24">
-    <div class="text-center mb-6">
-      <div class="text-6xl mb-2">🎁</div>
-      <h1 class="text-3xl font-black bg-gradient-to-r from-pink-400 via-fuchsia-400 to-amber-300 bg-clip-text text-transparent">劇透暗標交換禮物</h1>
-      <p class="text-white/60 mt-2">每人 $100 籌碼・看相片和 3 個劇透字搶禮物</p>
-    </div>
-    ${open ? `<div class="flex gap-2 mb-4">${tab('register', '第一次：登記禮物')}${tab('login', '已登記：重新登入')}</div>`
-           : `<div class="glass rounded-xl p-4 mb-4 text-amber-200">登記已截止。已登記的賓客請用名字和 PIN 重新登入。</div>`}
-    ${mode === 'register' ? regForm : loginForm}
+      <button type="submit" class="no-tap w-full py-4 rounded-xl text-lg font-bold bg-gradient-to-r from-pink-500 to-fuchsia-600 active:scale-[.98] disabled:opacity-50">完成登記</button>
+    </form>
   </div>`;
-  const rf = document.getElementById('regForm'); if (rf) rf.addEventListener('submit', doRegister);
-  const lf = document.getElementById('loginForm'); if (lf) lf.addEventListener('submit', doLogin);
+  document.getElementById('regForm').addEventListener('submit', doRegister);
   bindPhotoPreview('regPhoto', 'regPreview');
 }
 
+// ---------- 競投頁 ----------
 function guestHeader() {
-  const g = S.game, st = g.status, left = secondsLeft();
+  const left = secondsLeft();
   return `
   <div class="sticky top-0 z-30 bg-black/70 backdrop-blur border-b border-white/10">
     <div class="max-w-md mx-auto px-4 py-3 flex items-center gap-3">
+      <button class="text-white/70 text-xl pr-1" onclick="goLanding()" aria-label="回首頁">←</button>
       <div class="flex-1 min-w-0">
         <div class="font-bold truncate">👤 ${esc(S.me.name)}</div>
-        <div class="text-xs text-white/60">第 ${g.current_round} 輪 ・
-          <span class="inline-block px-2 rounded-full text-white ${STATUS_COLOR[st]}">${regOpen() ? '登記中' : STATUS_LABEL[st]}</span></div>
+        <div class="text-xs text-white/60 truncate">${statusText()}${roundTargetText() ? '・' + roundTargetText() : ''}</div>
       </div>
       <div id="g-timer" class="font-mono text-2xl font-black ${left != null && left <= 15 ? 'text-rose-400' : ''}">${fmtTime(left)}</div>
       <div class="text-right">
@@ -418,7 +494,6 @@ function renderOwnGiftCard() {
 
 function renderGuestWon() {
   const g = giftById(S.me.won_gift_id);
-  const reveal = S.game.status === 'REVEAL';
   const penalty = g && g.status === 'PENALTY';
   return `
   <div class="glass rounded-3xl p-6 text-center pop">
@@ -428,12 +503,11 @@ function renderGuestWon() {
     ${photoImg(g, 'w-full h-56 rounded-2xl mt-4')}
     <div class="mt-3 flex flex-wrap justify-center gap-2">${clueChips(g && g.clues, 'text-base')}</div>
     <div class="mt-4 text-white/70">${penalty ? '成交價 $0' : `第 ${g.won_round} 輪 ・ 成交價 <b class="text-white">$${g.winning_price}</b>`}</div>
-    ${reveal && g ? `
-      <div class="mt-6 rounded-2xl bg-gradient-to-br from-fuchsia-600 to-pink-600 p-5 pop">
-        <div class="text-sm text-white/80">🎁 揭曉：這份禮物來自</div>
-        <div class="text-3xl font-black mt-1">${esc(g.owner_name || '？')}</div>
-        <div class="text-sm text-white/80 mt-2">可以拆禮物了！</div>
-      </div>` : `<div class="mt-6 text-white/50 text-sm">等主持「同步拆禮」…</div>`}
+    <div class="mt-6 rounded-2xl bg-gradient-to-br from-fuchsia-600 to-pink-600 p-5 pop">
+      <div class="text-sm text-white/80">🎁 這份禮物來自</div>
+      <div class="text-3xl font-black mt-1">${esc(S.wonFrom || (g && g.owner_name) || '？')}</div>
+      <div class="text-sm text-white/80 mt-2">${S.game.status === 'REVEAL' ? '可以拆禮物了！' : '先別聲張，等主持「同步拆禮」！'}</div>
+    </div>
   </div>`;
 }
 
@@ -457,7 +531,7 @@ function renderGuestGiftCard(g) {
         <div class="flex flex-wrap gap-1.5 mt-1">${clueChips(g.clues)}</div>
       </div>
     </div>
-    ${S.game.status === 'WAITING' && regOpen() ? '' : `
+    ${regOpen() ? '' : `
     <div class="flex gap-2 mt-3">
       ${btn('−10', 'bg-slate-700', `doBid(${g.id},-10)`, !canBid || my <= 0)}
       ${btn('−5', 'bg-slate-700', `doBid(${g.id},-5)`, !canBid || my <= 0)}
@@ -469,14 +543,13 @@ function renderGuestGiftCard(g) {
   </div>`;
 }
 
-function renderGuest() {
-  if (!S.me) return renderGuestLogin();
+function renderBidPage() {
   if (UI.editing && regOpen()) {
-    if (UI.viewKey === 'edit') return;           // 修改中不要重繪
+    if (UI.viewKey === 'edit') return;            // 修改中不要重繪
   } else if (UI.editing) {
-    UI.editing = false;                           // 登記剛截止
+    UI.editing = false;
   }
-  UI.viewKey = UI.editing ? 'edit' : 'main';
+  UI.viewKey = UI.editing ? 'edit' : 'bid';
   const g = S.game;
   let body;
   if (S.me.won_gift_id) {
@@ -488,10 +561,10 @@ function renderGuest() {
     const active = S.gifts.filter(x => x.status === 'ACTIVE' && x.id !== ownId);
     const locked = S.gifts.filter(x => x.status === 'LOCKED').sort((a, b) => b.won_round - a.won_round);
     const hint = regOpen()
-      ? `登記中：目前 ${S.gifts.length} 份禮物。先看看大家的禮物，主持開始第 1 輪後就會截止登記。`
+      ? `登記中：目前 ${S.gifts.length} 份禮物。主持開始第 1 輪後就會截止登記並開始競投。`
       : ({
           WAITING: '等待主持開始下一輪。已出的價會保留到下一輪。',
-          BIDDING: '暗標進行中：別人看不到你的出價。倒數結束時，全場最高價的 5 份會被鎖定。',
+          BIDDING: `暗標進行中：別人看不到你的出價。倒數結束時，全場最高價的 ${g.round_target} 份會被鎖定。`,
           TIE_BREAK: '有人撞價，主持處理決鬥中，暫停出價。',
           PENALTY_READY: '競投結束！等主持分配懲罰區並同步拆禮。'
         }[g.status] || '');
@@ -509,10 +582,17 @@ function renderGuest() {
   }
   $app.innerHTML = `${guestHeader()}
     <div class="max-w-md mx-auto px-4 pt-4 pb-28">${body}
-      <div class="text-center mt-8"><button class="text-xs text-white/40 underline" onclick="logout()">登出</button></div>
+      <div class="text-center mt-8"><button class="text-xs text-white/40 underline" onclick="forgetMe()">讓這部手機忘記我</button></div>
     </div>`;
   const ef = document.getElementById('editForm');
   if (ef) { ef.addEventListener('submit', doEditGift); bindPhotoPreview('editPhoto', 'editPreview'); }
+}
+
+function renderGuest() {
+  if (UI.view === 'register') return renderRegister();
+  if (UI.view === 'bid' && S.me) return renderBidPage();
+  UI.view = 'landing';
+  return renderLanding();
 }
 
 // =====================================================================
@@ -542,16 +622,6 @@ const hostPenalty = () => {
   if (!confirm('分配懲罰區並同步揭曉所有送禮人？此步驟無法復原。')) return;
   hostCall('assign_penalty', {}, d => d && d.self_match ? '已揭曉（剩餘組合無法避開自抽）' : '💀 懲罰區已分配，全場揭曉！');
 };
-const hostResetBidding = () => {
-  if (!confirm('重置競投：保留所有登記與相片，清除出價與得主，回到第 1 輪並重開登記。確定？')) return;
-  hostCall('reset_bidding', {}, '競投已重置');
-};
-const hostResetAll = () => {
-  if (!confirm('清空全部：刪除所有賓客、禮物登記與出價。所有人要重新登記。確定？')) return;
-  if (prompt('請輸入 RESET 確認') !== 'RESET') return;
-  hostCall('reset_all', {}, '已清空全部');
-};
-
 let autoSettledFor = null;
 function maybeAutoSettle() {
   if (!AUTO_SETTLE || !S.game || S.game.status !== 'BIDDING') return;
@@ -617,6 +687,10 @@ function renderHost() {
       <div class="text-center"><div class="text-white/60 text-sm">已登記禮物</div>
         <div class="text-5xl font-black">${S.gifts.length}<span class="text-2xl text-white/50"> / ${g.max_gifts}</span></div></div>
       <div class="text-center"><div class="text-white/60 text-sm">剩餘禮物</div><div class="text-5xl font-black">${active.length}</div></div>
+      <div class="text-center"><div class="text-white/60 text-sm">${['BIDDING', 'TIE_BREAK'].includes(st) ? '本輪決出' : '下一輪決出'}</div>
+        <div class="text-5xl font-black">${['BIDDING', 'TIE_BREAK'].includes(st) ? `${g.round_locked_count}<span class="text-2xl text-white/50"> / ${g.round_target}</span>`
+          : (st === 'WAITING' && active.length > 5 ? Math.min(5, active.length - 5) : '–')}</div>
+        <div class="text-xs text-white/40">保留 5 份給懲罰區</div></div>
       <div class="flex-1 text-center">
         <div class="text-white/60 text-sm">倒數</div>
         <div id="h-timer" class="font-mono text-8xl font-black leading-none ${left != null && left <= 15 ? 'text-rose-400' : 'text-amber-300'}">${fmtTime(left)}</div>
@@ -629,12 +703,9 @@ function renderHost() {
 
     <div class="mt-4 flex flex-wrap gap-3">
       ${B(`▶️ 開始第 ${g.current_round} 輪（${Math.round(ROUND_SECONDS / 60 * 10) / 10} 分鐘）`, 'hostStart()', st === 'WAITING' && active.length > 5, 'bg-emerald-600')}
-      ${B('⚡ 結束本輪並結算（鎖定最熱門 5 份）', 'hostSettle()', st === 'BIDDING', 'bg-pink-600')}
+      ${B(`⚡ 結束本輪並結算（鎖定最熱門 ${['BIDDING', 'TIE_BREAK'].includes(st) ? g.round_target : 5} 份）`, 'hostSettle()', st === 'BIDDING', 'bg-pink-600')}
       ${B('💀 分配最後懲罰區 & 同步拆禮', 'hostPenalty()', st === 'PENALTY_READY' || (st === 'WAITING' && active.length <= 5 && active.length > 0), 'bg-amber-500 text-black')}
       ${canToggleReg ? B(g.registration_open ? '🔒 截止登記' : '🔓 重開登記', 'hostToggleReg()', true, 'bg-sky-700 text-base') : ''}
-      <div class="flex-1"></div>
-      ${B('🔄 重置競投', 'hostResetBidding()', true, 'bg-slate-700 text-base')}
-      ${B('🗑 清空全部', 'hostResetAll()', true, 'bg-slate-800 text-base')}
     </div>
     ${tie}
 
@@ -696,7 +767,7 @@ setInterval(() => {
     el.textContent = fmtTime(left);
     el.classList.toggle('text-rose-400', left != null && left <= 15);
   }
-  if (lastLeft !== null && lastLeft > 0 && left === 0) { UI.viewKey = null; render(); }
+  if (lastLeft !== null && lastLeft > 0 && left === 0) render();
   lastLeft = left;
   if (IS_HOST) maybeAutoSettle();
 }, 1000);
@@ -708,7 +779,6 @@ setInterval(() => {
     $app.innerHTML = `<div class="max-w-md mx-auto mt-24 glass rounded-2xl p-6">❌ 無法連線資料庫：${esc(e.message)}<br><span class="text-white/60 text-sm">請確認已執行 supabase_setup.sql，以及 URL / anon key 是否正確。</span></div>`;
     return;
   }
-  if (!IS_HOST) await loadGuestState();
   S.loaded = true;
   render();
   subscribeRealtime();

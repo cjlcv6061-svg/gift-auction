@@ -1,12 +1,14 @@
 -- =====================================================================
--- 🎁 40 人劇透暗標交換禮物 — Supabase 安裝 SQL（v2：賓客自助登記）
+-- 🎁 40 人劇透暗標交換禮物 — Supabase 安裝 SQL（v3：賓客自助登記、得標即見送禮人）
 -- 用法：整份貼進 Supabase → SQL Editor → Run。可重複執行（會清空所有遊戲資料）。
 --
 -- 設計重點：
 --   * 賓客自己登記：名字 + 4 位 PIN + 包裝相片 + 3 個劇透字，系統自動配禮物編號，
 --     禮物和登記人綁定（伺服器端防自投，不靠自報編號）。
 --   * 包裝相片放 Storage 公開 bucket「gift-photos」，一開始就公開。
---   * 送禮人身分到「同步拆禮」才公開。
+--   * 禮物編號照登記順序。
+--   * 送禮人身分：得標者在鎖定那一刻就能在自己頁面看到（經 PIN 驗證）；
+--     大電視和其他人到「同步拆禮」才看到。
 --   * 所有寫入都經 SQL 函式（RPC）；出價上限、截標時間、結算都在伺服器端單一交易內完成。
 --   * RLS 開啟：匿名只可讀公開表；PIN、出價明細、送禮人對應不外露。
 --   * Host Key 寫死在 _assert_host()，要改請同時改 index.html 的 HOST_KEY。
@@ -127,6 +129,10 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
     'user',     (SELECT row_to_json(u) FROM users u WHERE u.id = p_user),
     'own_gift', (SELECT row_to_json(g) FROM gifts g JOIN gift_secrets s ON s.gift_id = g.id
                   WHERE s.owner_user_id = p_user),
+    'won_from', (SELECT ou.name FROM users me
+                   JOIN gift_secrets s ON s.gift_id = me.won_gift_id
+                   JOIN users ou ON ou.id = s.owner_user_id
+                  WHERE me.id = p_user),
     'bids',     COALESCE((SELECT json_agg(json_build_object('gift_id', gift_id, 'amount', amount) ORDER BY gift_id)
                           FROM bids WHERE user_id = p_user), '[]'::json),
     'balance',  100 - COALESCE((SELECT sum(amount) FROM bids WHERE user_id = p_user), 0)
@@ -264,9 +270,10 @@ BEGIN
   END IF;
   v_clues := _check_gift_input(p_clues, p_photo_path);
 
-  SELECT min(n) INTO v_num FROM generate_series(1, gs.max_gifts) n
-   WHERE NOT EXISTS (SELECT 1 FROM gifts WHERE gift_number = n);
-  IF v_num IS NULL THEN RAISE EXCEPTION '禮物已滿 % 份，登記已截止', gs.max_gifts; END IF;
+  IF (SELECT count(*) FROM gifts) >= gs.max_gifts THEN
+    RAISE EXCEPTION '禮物已滿 % 份，登記已截止', gs.max_gifts;
+  END IF;
+  SELECT COALESCE(max(gift_number), 0) + 1 INTO v_num FROM gifts;   -- 照登記順序編號
 
   INSERT INTO users (name) VALUES (v_name) RETURNING * INTO v_user;
   INSERT INTO user_secrets (user_id, pin_code) VALUES (v_user.id, p_pin);
@@ -495,7 +502,7 @@ BEGIN
                            'guests_without_gift', m - k, 'self_match', NOT ok);
 END $$;
 
--- 重置競投：保留所有登記（賓客、禮物、相片），清掉出價與結果，重開登記
+-- 重置競投（僅管理者在 SQL Editor 用：SELECT reset_bidding('2048');）：保留所有登記，清掉出價與結果，重開登記
 CREATE FUNCTION reset_bidding(p_key TEXT) RETURNS json
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
 BEGIN
@@ -514,7 +521,7 @@ BEGIN
   RETURN json_build_object('gifts', (SELECT count(*) FROM gifts));
 END $$;
 
--- 清空全部：刪除所有賓客、禮物登記與出價（Storage 裡的相片檔不會刪，可在 Dashboard 清空 bucket）
+-- 清空全部（僅管理者在 SQL Editor 用：SELECT reset_all('2048');）：刪除所有賓客、禮物與出價（Storage 相片檔不會刪）
 CREATE FUNCTION reset_all(p_key TEXT) RETURNS json
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
 BEGIN
@@ -554,11 +561,15 @@ REVOKE ALL ON FUNCTION _assert_host(TEXT), _guest_json(UUID), _check_gift_input(
 REVOKE ALL ON FUNCTION server_now(), register_guest(TEXT, TEXT, TEXT[], TEXT), login_guest(TEXT, TEXT),
   guest_state(UUID, TEXT), update_my_gift(UUID, TEXT, TEXT[], TEXT), place_bid(UUID, TEXT, INT, INT, BOOLEAN),
   set_registration(TEXT, BOOLEAN), start_round(TEXT, INT), settle_round(TEXT), resolve_tie(TEXT, UUID),
-  assign_penalty(TEXT), reset_bidding(TEXT), reset_all(TEXT) FROM PUBLIC;
+  assign_penalty(TEXT) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION server_now(), register_guest(TEXT, TEXT, TEXT[], TEXT), login_guest(TEXT, TEXT),
   guest_state(UUID, TEXT), update_my_gift(UUID, TEXT, TEXT[], TEXT), place_bid(UUID, TEXT, INT, INT, BOOLEAN),
   set_registration(TEXT, BOOLEAN), start_round(TEXT, INT), settle_round(TEXT), resolve_tie(TEXT, UUID),
-  assign_penalty(TEXT), reset_bidding(TEXT), reset_all(TEXT) TO anon, authenticated;
+  assign_penalty(TEXT) TO anon, authenticated;
+
+-- 重置函式只給管理者（SQL Editor / service role），網頁不能呼叫
+REVOKE ALL ON FUNCTION reset_bidding(TEXT), reset_all(TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION reset_bidding(TEXT), reset_all(TEXT) TO service_role;
 
 -- ---------- Realtime ----------
 DO $$
