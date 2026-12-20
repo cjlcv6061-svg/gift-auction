@@ -1,5 +1,5 @@
 -- =====================================================================
--- 🎁 40 人劇透暗標交換禮物 — Supabase 安裝 SQL（v4：同價最先出價者得標、熱度榜顯示領先者）
+-- 🎁 劇透暗標交換禮物 — Supabase 安裝 SQL（v5：出價只收 ±1 / ±10，不允許 All-in）
 -- 用法：整份貼進 Supabase → SQL Editor → Run。可重複執行（會清空所有遊戲資料）。
 --
 -- 設計重點：
@@ -310,7 +310,8 @@ BEGIN
   RETURN _guest_json(p_user);
 END $$;
 
--- 出價：p_delta 為增減額（例如 +10 / -5），p_all_in = true 時把可用籌碼全押此禮物。
+-- 出價：p_delta 為增減額，只收 -10 / -1 / +1 / +10；-100 = 撤回這份的出價。
+-- p_all_in 參數保留只為相容舊版網頁，傳 true 一律拒絕。
 CREATE FUNCTION place_bid(p_user UUID, p_pin TEXT, p_gift_id INT,
                           p_delta INT DEFAULT 0, p_all_in BOOLEAN DEFAULT false) RETURNS json
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
@@ -323,6 +324,11 @@ DECLARE
   v_max INT;
   v_new INT;
 BEGIN
+  IF COALESCE(p_all_in, false) THEN RAISE EXCEPTION '不允許 All-in'; END IF;
+  IF p_delta IS NULL OR p_delta NOT IN (-100, -10, -1, 1, 10) THEN
+    RAISE EXCEPTION '出價只能 -10、-1、+1、+10';
+  END IF;
+
   -- 先拿 game_state 共享鎖：結算拿排他鎖，兩者自動排隊
   SELECT * INTO gs FROM game_state WHERE id = 1 FOR SHARE;
   IF gs.status <> 'BIDDING' OR gs.round_ends_at IS NULL OR clock_timestamp() > gs.round_ends_at THEN
@@ -347,7 +353,7 @@ BEGIN
     FROM bids WHERE user_id = p_user;
   v_max := 100 - v_others;
 
-  v_new := CASE WHEN p_all_in THEN v_max ELSE v_cur + COALESCE(p_delta, 0) END;
+  v_new := v_cur + p_delta;
   IF v_new < 0 THEN v_new := 0; END IF;
   IF v_new > v_max THEN RAISE EXCEPTION '籌碼不足：這份禮物最多可出 $%', v_max; END IF;
 

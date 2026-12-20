@@ -334,11 +334,11 @@ function startEdit() { UI.editing = true; UI.viewKey = null; render(); }
 function cancelEdit() { UI.editing = false; UI.viewKey = null; render(); }
 
 let bidSeq = 0;
-async function doBid(giftId, delta, allIn = false) {
+async function doBid(giftId, delta) {
   const sess = currentSession();
   if (!sess) return;
   const seq = ++bidSeq;
-  const { data, error } = await sb.rpc('place_bid', { p_user: sess.id, p_pin: sess.pin, p_gift_id: giftId, p_delta: delta, p_all_in: allIn });
+  const { data, error } = await sb.rpc('place_bid', { p_user: sess.id, p_pin: sess.pin, p_gift_id: giftId, p_delta: delta });
   if (error) { toast(error.message, 'err'); return; }
   if (seq === bidSeq) { applyGuestJson(data); render(); }
   scheduleHeat();
@@ -549,10 +549,9 @@ function renderGuestGiftCard(g) {
     ${regOpen() ? '' : `
     <div class="flex gap-2 mt-3">
       ${btn('−10', 'bg-slate-700', `doBid(${g.id},-10)`, !canBid || my <= 0)}
-      ${btn('−5', 'bg-slate-700', `doBid(${g.id},-5)`, !canBid || my <= 0)}
-      ${btn('+5', 'bg-fuchsia-700', `doBid(${g.id},5)`, !canBid || S.balance < 5)}
+      ${btn('−1', 'bg-slate-700', `doBid(${g.id},-1)`, !canBid || my <= 0)}
+      ${btn('+1', 'bg-fuchsia-700', `doBid(${g.id},1)`, !canBid || S.balance < 1)}
       ${btn('+10', 'bg-pink-600', `doBid(${g.id},10)`, !canBid || S.balance < 10)}
-      ${btn('All-in', 'bg-amber-500 text-black', `doBid(${g.id},0,true)`, !canBid || S.balance <= 0)}
     </div>
     ${my > 0 && canBid ? `<button class="no-tap mt-2 text-xs text-white/50 underline" onclick="doBid(${g.id},-100)">撤回這份的出價</button>` : ''}`}
   </div>`;
@@ -617,7 +616,14 @@ async function hostCall(fn, args = {}, okMsg) {
   hostBusy = true; render();
   const { data, error } = await sb.rpc(fn, { p_key: HOST_KEY, ...args });
   hostBusy = false;
-  if (error) { toast(error.message, 'err'); render(); return null; }
+  if (error) {
+    // 自動結算和手動結算撞在一起、或連按兩次：另一邊已經做完，安靜地更新畫面就好
+    const benign = (fn === 'settle_round' && /目前不是競投中/.test(error.message)) ||
+                   (fn === 'start_round' && /目前狀態（(BIDDING|TIE_BREAK)）/.test(error.message));
+    if (!benign) toast(error.message, 'err');
+    await refresh();
+    return null;
+  }
   if (okMsg) toast(typeof okMsg === 'function' ? okMsg(data) : okMsg, 'ok');
   await refresh();
   return data;
@@ -631,7 +637,11 @@ const hostSettle = () => hostCall('settle_round', {}, '本輪鎖定完成');
 const hostToggleReg = () => hostCall('set_registration', { p_open: !S.game.registration_open },
   d => d && d.registration_open ? '已重開登記' : '已截止登記');
 const hostPenalty = () => {
-  if (!confirm('分配懲罰區並同步揭曉所有送禮人？此步驟無法復原。')) return;
+  const left = S.gifts.filter(x => x.status === 'ACTIVE').length;
+  const msg = left > 5
+    ? `還有 ${left} 份禮物沒決出，全部 ${left} 人會一起進懲罰區並同步揭曉送禮人。此步驟無法復原，確定？`
+    : '分配懲罰區並同步揭曉所有送禮人？此步驟無法復原。';
+  if (!confirm(msg)) return;
   hostCall('assign_penalty', {}, d => d && d.self_match ? '已揭曉（剩餘組合無法避開自抽）' : '💀 懲罰區已分配，全場揭曉！');
 };
 let autoSettledFor = null;
@@ -694,7 +704,7 @@ function renderHost() {
     <div class="mt-4 flex flex-wrap gap-3">
       ${B(`▶️ 開始第 ${g.current_round} 輪（${Math.round(ROUND_SECONDS / 60 * 10) / 10} 分鐘）`, 'hostStart()', st === 'WAITING' && active.length > 5, 'bg-emerald-600')}
       ${B(`⚡ 結束本輪並結算（鎖定最熱門 ${['BIDDING', 'TIE_BREAK'].includes(st) ? g.round_target : 5} 份）`, 'hostSettle()', st === 'BIDDING', 'bg-pink-600')}
-      ${B('💀 分配最後懲罰區 & 同步拆禮', 'hostPenalty()', st === 'PENALTY_READY' || (st === 'WAITING' && active.length <= 5 && active.length > 0), 'bg-amber-500 text-black')}
+      ${B('💀 分配最後懲罰區 & 同步拆禮', 'hostPenalty()', st === 'PENALTY_READY' || (st === 'WAITING' && active.length > 0 && g.current_round > 1), 'bg-amber-500 text-black')}
       ${canToggleReg ? B(g.registration_open ? '🔒 截止登記' : '🔓 重開登記', 'hostToggleReg()', true, 'bg-sky-700 text-base') : ''}
     </div>
 
