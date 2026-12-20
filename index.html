@@ -75,7 +75,7 @@ const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { realtime: { 
 // ---------- 共用狀態 ----------
 const S = {
   game: null, gifts: [], users: [], heat: [],
-  me: null, ownGift: null, wonFrom: null, myBids: {}, balance: 100,
+  me: null, ownGift: null, wonFrom: null, myBids: {}, balance: 100, chips: 100,
   clockOffset: 0, loaded: false
 };
 const UI = { view: 'landing', pinFor: null, editing: false, busy: false, viewKey: null };
@@ -220,13 +220,14 @@ function applyGuestJson(j) {
   const prevBids = S.me && j.user && S.me.id === j.user.id ? S.myBids : {};
   S.me = j.user; S.ownGift = j.own_gift; S.wonFrom = j.won_from || null;
   S.myBids = Object.fromEntries((j.bids || []).map(b => [b.gift_id, b.amount]));
-  S.balance = j.balance;
+  S.balance = j.balance; S.chips = j.chips ?? S.chips;
   if (S.loaded) {
     for (const [gid, amt] of Object.entries(prevBids)) {
       if (S.myBids[gid] != null) continue;
       const g = giftById(Number(gid));
       if (g && g.status !== 'ACTIVE' && g.winner_user_id !== S.me.id && !S.me.won_gift_id) {
-        toast(`#${g.gift_number} 被搶走了，你的 $${amt} 已退回`, 'warn');
+        const burned = Math.floor(amt / 2);           // 退一半（0.5 四捨五入），燒其餘
+        toast(`#${g.gift_number} 落標，燒走 $${burned}，剩 $${S.chips}`, 'warn');
       }
     }
   }
@@ -461,8 +462,9 @@ function guestHeader() {
       </div>
       <div id="g-timer" class="font-mono text-2xl font-black ${left != null && left <= 15 ? 'text-rose-400' : ''}">${fmtTime(left)}</div>
       <div class="text-right">
-        <div class="text-xs text-white/60">剩餘籌碼</div>
+        <div class="text-xs text-white/60">可出價</div>
         <div class="text-2xl font-black text-amber-300">$${S.balance}</div>
+        <div class="text-[10px] text-white/50">籌碼 $${S.chips}</div>
       </div>
     </div>
   </div>`;
@@ -577,8 +579,8 @@ function renderBidPage() {
     const hint = regOpen()
       ? `登記中：目前 ${S.gifts.length} 份禮物。主持開始第 1 輪後就會截止登記並開始競投。`
       : ({
-          WAITING: '等待主持開始下一輪。已出的價會保留到下一輪。',
-          BIDDING: `倒數結束時，全場最高價的 ${g.round_target} 份會被鎖定；同價時最先出到該價的人得標。`,
+          WAITING: '等待主持開始下一輪。沒鎖定的出價會保留到下一輪。',
+          BIDDING: `倒數結束時，全場最高價的 ${g.round_target} 份會被鎖定；同價時最先出到該價的人得標。落標會燒掉出價的一半，沒鎖定的出價保留到下一輪。`,
           PENALTY_READY: '競投結束！等主持分配懲罰區並同步拆禮。'
         }[g.status] || '');
     body = `

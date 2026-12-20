@@ -1,5 +1,5 @@
 -- =====================================================================
--- 🎁 劇透暗標交換禮物 — Supabase 安裝 SQL（v5：出價只收 ±1 / ±10，不允許 All-in）
+-- 🎁 劇透暗標交換禮物 — Supabase 安裝 SQL（v6：落標燒一半籌碼，籌碼跨輪累積）
 -- 用法：整份貼進 Supabase → SQL Editor → Run。可重複執行（會清空所有遊戲資料）。
 --
 -- 設計重點：
@@ -9,6 +9,9 @@
 --   * 禮物編號照登記順序。
 --   * 送禮人身分：得標者在鎖定那一刻就能在自己頁面看到（經 PIN 驗證）；
 --     大電視和其他人到「同步拆禮」才看到。
+--   * 籌碼：每人起始 $100，跨輪累積。可出價上限 = 籌碼 − 目前所有出價總和。
+--     某份禮物鎖定時，對它出價但沒得標的人退回一半（0.5 四捨五入），其餘燒掉。
+--     沒鎖定的禮物上的出價保留到下一輪、不燒；自己按 −1 / −10 / 撤回不燒；得標者其他出價作廢、不燒。
 --   * 同價時最先出到該價者得標（不再暫停決鬥）；熱度榜公開每份禮物目前的最高價、人數與領先者名字。
 --   * Supabase 開了 safeupdate：所有 DELETE / UPDATE 都要有 WHERE（全表就寫 WHERE true）。
 --   * 所有寫入都經 SQL 函式（RPC）；出價上限、截標時間、結算都在伺服器端單一交易內完成。
@@ -52,7 +55,8 @@ CREATE UNIQUE INDEX users_name_uniq ON users (lower(btrim(name)));
 
 CREATE TABLE user_secrets (
   user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-  pin_code TEXT NOT NULL CHECK (pin_code ~ '^[0-9]{4}$')
+  pin_code TEXT NOT NULL CHECK (pin_code ~ '^[0-9]{4}$'),
+  chips INT NOT NULL DEFAULT 100 CHECK (chips >= 0)   -- 籌碼（私密；落標燒掉的會從這裡扣）
 );
 
 -- ---------- 3. 禮物（公開：編號、相片、劇透字、競投結果） ----------
@@ -141,7 +145,9 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
                   WHERE me.id = p_user),
     'bids',     COALESCE((SELECT json_agg(json_build_object('gift_id', gift_id, 'amount', amount) ORDER BY gift_id)
                           FROM bids WHERE user_id = p_user), '[]'::json),
-    'balance',  100 - COALESCE((SELECT sum(amount) FROM bids WHERE user_id = p_user), 0)
+    'chips',    (SELECT chips FROM user_secrets WHERE user_id = p_user),
+    'balance',  (SELECT chips FROM user_secrets WHERE user_id = p_user)
+                - COALESCE((SELECT sum(amount) FROM bids WHERE user_id = p_user), 0)
   );
 $$;
 
@@ -173,7 +179,7 @@ BEGIN
   RETURN v;
 END $$;
 
--- 鎖定一份禮物：得主離場（其他出價作廢），落選者出價刪除＝即時退錢
+-- 鎖定一份禮物：得主離場（其他出價作廢、不燒）；落標者退一半、燒一半
 CREATE FUNCTION _lock_gift(p_gift INT, p_user UUID, p_price INT, p_round INT) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
 BEGIN
@@ -183,6 +189,10 @@ BEGIN
   IF NOT FOUND THEN RAISE EXCEPTION '禮物 % 已不在競投中', p_gift; END IF;
   UPDATE users SET won_gift_id = p_gift WHERE id = p_user;
   DELETE FROM bids WHERE user_id = p_user;
+  -- 落標燒籌碼：退回出價的一半（0.5 四捨五入，即向上），燒掉其餘 = floor(a/2)
+  -- 例：$30 → 退 15 燒 15；$7 → 退 4 燒 3；$1 → 退 1 燒 0
+  UPDATE user_secrets s SET chips = GREATEST(0, s.chips - b.amount / 2)
+    FROM bids b WHERE b.gift_id = p_gift AND b.user_id = s.user_id;
   DELETE FROM bids WHERE gift_id = p_gift;
 END $$;
 
@@ -351,11 +361,11 @@ BEGIN
          COALESCE(sum(amount) FILTER (WHERE gift_id <> p_gift_id), 0)
     INTO v_cur, v_others
     FROM bids WHERE user_id = p_user;
-  v_max := 100 - v_others;
+  v_max := (SELECT chips FROM user_secrets WHERE user_id = p_user) - v_others;
 
   v_new := v_cur + p_delta;
   IF v_new < 0 THEN v_new := 0; END IF;
-  IF v_new > v_max THEN RAISE EXCEPTION '籌碼不足：這份禮物最多可出 $%', v_max; END IF;
+  IF v_new > v_max THEN RAISE EXCEPTION '籌碼不足：這份禮物最多可出 $%', GREATEST(v_max, 0); END IF;
 
   IF v_new = 0 THEN
     DELETE FROM bids WHERE user_id = p_user AND gift_id = p_gift_id;
@@ -507,6 +517,7 @@ BEGIN
   UPDATE gifts SET status = 'ACTIVE', winner_user_id = NULL, winning_price = NULL,
                    won_round = NULL, owner_name = NULL WHERE true;
   UPDATE users SET won_gift_id = NULL WHERE true;
+  UPDATE user_secrets SET chips = 100 WHERE true;
   UPDATE gift_heat SET top_amount = 0, bidder_count = 0, updated_at = now() WHERE true;
   UPDATE game_state SET current_round = 1, status = 'WAITING', registration_open = true,
          round_ends_at = NULL, round_target = 5, round_locked_count = 0,
