@@ -386,7 +386,7 @@ BEGIN
   RETURN json_build_object('registration_open', p_open);
 END $$;
 
-CREATE FUNCTION start_round(p_key TEXT, p_seconds INT DEFAULT 120) RETURNS json
+CREATE FUNCTION start_round(p_key TEXT, p_seconds INT DEFAULT 60) RETURNS json
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
 DECLARE
   gs game_state;

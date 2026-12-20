@@ -30,7 +30,7 @@
 const SUPABASE_URL      = 'https://nkpbdfmuyvnvxjeiafpl.supabase.co';
 const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im5rcGJkZm11eXZudnhqZWlhZnBsIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTc3MTE5MzEsImV4cCI6MjExMzI4NzkzMX0.tLy0I1MC3qb_iIXWNG71KmMeq3KZJBfxIxiFHK6C2NE';
 const HOST_KEY          = '2048';  // 要改的話，SQL 裡 _assert_host() 也要一起改
-const ROUND_SECONDS     = 120;     // 每輪秒數
+const ROUND_SECONDS     = 60;      // 每輪秒數
 const AUTO_SETTLE       = true;    // 大電視倒數歸零時自動結算
 const BUCKET            = 'gift-photos';
 // =================================================
@@ -702,7 +702,7 @@ function renderHost() {
     </div>
 
     <div class="mt-4 flex flex-wrap gap-3">
-      ${B(`▶️ 開始第 ${g.current_round} 輪（${Math.round(ROUND_SECONDS / 60 * 10) / 10} 分鐘）`, 'hostStart()', st === 'WAITING' && active.length > 5, 'bg-emerald-600')}
+      ${B(`▶️ 開始第 ${g.current_round} 輪（${ROUND_SECONDS} 秒）`, 'hostStart()', st === 'WAITING' && active.length > 5, 'bg-emerald-600')}
       ${B(`⚡ 結束本輪並結算（鎖定最熱門 ${['BIDDING', 'TIE_BREAK'].includes(st) ? g.round_target : 5} 份）`, 'hostSettle()', st === 'BIDDING', 'bg-pink-600')}
       ${B('💀 分配最後懲罰區 & 同步拆禮', 'hostPenalty()', st === 'PENALTY_READY' || (st === 'WAITING' && active.length > 0 && g.current_round > 1), 'bg-amber-500 text-black')}
       ${canToggleReg ? B(g.registration_open ? '🔒 截止登記' : '🔓 重開登記', 'hostToggleReg()', true, 'bg-sky-700 text-base') : ''}
