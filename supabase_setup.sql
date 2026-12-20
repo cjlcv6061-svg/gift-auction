@@ -30,7 +30,7 @@ CREATE TABLE game_state (
   status TEXT NOT NULL DEFAULT 'WAITING'
     CHECK (status IN ('WAITING','BIDDING','TIE_BREAK','PENALTY_READY','REVEAL')),
   registration_open BOOLEAN NOT NULL DEFAULT true,
-  max_gifts INT NOT NULL DEFAULT 40,             -- 登記上限，可在 Table Editor 改
+  max_gifts INT NOT NULL DEFAULT 1000,           -- 登記上限（實際上不設限），可在 Table Editor 改
   round_ends_at TIMESTAMPTZ,
   round_target INT NOT NULL DEFAULT 5,
   round_locked_count INT NOT NULL DEFAULT 0,

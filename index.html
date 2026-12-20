@@ -120,7 +120,7 @@ function scheduleRefresh(delay = 250) {
   if (refreshTimer) return;
   refreshTimer = setTimeout(() => { refreshTimer = null; refresh(); }, delay);
 }
-// 熱度榜變動只重抓 gift_heat（每次出價都會觸發，40 支手機一起收）
+// 熱度榜變動只重抓 gift_heat（每次出價都會觸發，所有手機一起收）
 function scheduleHeat() {
   if (heatTimer || refreshTimer) return;
   heatTimer = setTimeout(async () => {
@@ -354,7 +354,7 @@ const clueInputs = (vals = []) => [1, 2, 3].map(i =>
 
 function statusText() {
   const g = S.game;
-  if (regOpen()) return `登記中・${S.gifts.length} / ${g.max_gifts} 份`;
+  if (regOpen()) return '登記中';
   return `第 ${g.current_round} 輪・${STATUS_LABEL[g.status]}`;
 }
 function roundTargetText() {
@@ -676,8 +676,6 @@ function renderHost() {
         <div class="text-4xl font-black">第 ${g.current_round} 輪</div>
         <span class="inline-block mt-1 px-3 py-0.5 rounded-full text-sm ${open ? 'bg-sky-600' : STATUS_COLOR[st]}">${open ? '登記中' : STATUS_LABEL[st]}</span>
       </div>
-      <div class="text-center"><div class="text-white/60 text-sm">已登記禮物</div>
-        <div class="text-5xl font-black">${S.gifts.length}<span class="text-2xl text-white/50"> / ${g.max_gifts}</span></div></div>
       <div class="text-center"><div class="text-white/60 text-sm">剩餘禮物</div><div class="text-5xl font-black">${active.length}</div></div>
       <div class="text-center"><div class="text-white/60 text-sm">${['BIDDING', 'TIE_BREAK'].includes(st) ? '本輪決出' : '下一輪決出'}</div>
         <div class="text-5xl font-black">${['BIDDING', 'TIE_BREAK'].includes(st) ? `${g.round_locked_count}<span class="text-2xl text-white/50"> / ${g.round_target}</span>`
