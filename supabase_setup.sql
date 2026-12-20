@@ -1,5 +1,5 @@
 -- =====================================================================
--- 🎁 40 人劇透暗標交換禮物 — Supabase 安裝 SQL（v3：賓客自助登記、得標即見送禮人）
+-- 🎁 40 人劇透暗標交換禮物 — Supabase 安裝 SQL（v4：同價最先出價者得標、熱度榜顯示領先者）
 -- 用法：整份貼進 Supabase → SQL Editor → Run。可重複執行（會清空所有遊戲資料）。
 --
 -- 設計重點：
@@ -9,6 +9,8 @@
 --   * 禮物編號照登記順序。
 --   * 送禮人身分：得標者在鎖定那一刻就能在自己頁面看到（經 PIN 驗證）；
 --     大電視和其他人到「同步拆禮」才看到。
+--   * 同價時最先出到該價者得標（不再暫停決鬥）；熱度榜公開每份禮物目前的最高價、人數與領先者名字。
+--   * Supabase 開了 safeupdate：所有 DELETE / UPDATE 都要有 WHERE（全表就寫 WHERE true）。
 --   * 所有寫入都經 SQL 函式（RPC）；出價上限、截標時間、結算都在伺服器端單一交易內完成。
 --   * RLS 開啟：匿名只可讀公開表；PIN、出價明細、送禮人對應不外露。
 --   * Host Key 寫死在 _assert_host()，要改請同時改 index.html 的 HOST_KEY。
@@ -84,12 +86,13 @@ CREATE TABLE bids (
   UNIQUE (user_id, gift_id)
 );
 
--- ---------- 5. 熱度榜（公開：只有最高價與人數） ----------
+-- ---------- 5. 熱度榜（公開：最高價、人數、目前領先者） ----------
 CREATE TABLE gift_heat (
   gift_id INT PRIMARY KEY REFERENCES gifts(id) ON DELETE CASCADE,
   top_amount INT NOT NULL DEFAULT 0,
   bidder_count INT NOT NULL DEFAULT 0,
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  leader_name TEXT                      -- 目前最高價且最早出到該價的人
 );
 
 CREATE FUNCTION _refresh_heat(p_gift INT) RETURNS void
@@ -97,6 +100,9 @@ LANGUAGE sql SECURITY DEFINER SET search_path = public AS $$
   UPDATE gift_heat h
      SET top_amount   = COALESCE((SELECT max(amount) FROM bids WHERE gift_id = p_gift), 0),
          bidder_count = (SELECT count(*) FROM bids WHERE gift_id = p_gift),
+         leader_name  = (SELECT u.name FROM bids b JOIN users u ON u.id = b.user_id
+                          WHERE b.gift_id = p_gift
+                          ORDER BY b.amount DESC, b.updated_at ASC, b.id ASC LIMIT 1),
          updated_at   = now()
    WHERE h.gift_id = p_gift;
 $$;
@@ -180,13 +186,12 @@ BEGIN
   DELETE FROM bids WHERE gift_id = p_gift;
 END $$;
 
--- 全局貪婪續跑：鎖到本輪目標，遇撞價就暫停
+-- 全局貪婪：鎖到本輪目標。同價時最先出到該價者得標。
 CREATE FUNCTION _settle_continue() RETURNS json
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
 DECLARE
   gs game_state;
   top RECORD;
-  v_tied UUID[];
   v_active INT;
 BEGIN
   SELECT * INTO gs FROM game_state WHERE id = 1;
@@ -201,23 +206,7 @@ BEGIN
      LIMIT 1;
     EXIT WHEN NOT FOUND;
 
-    SELECT array_agg(b.user_id ORDER BY b.updated_at, b.id) INTO v_tied
-      FROM bids b JOIN users u ON u.id = b.user_id AND u.won_gift_id IS NULL
-     WHERE b.gift_id = top.gift_id AND b.amount = top.amount;
-
-    IF array_length(v_tied, 1) > 1 THEN
-      UPDATE game_state SET status = 'TIE_BREAK',
-             round_locked_count = gs.round_locked_count,
-             tie_break_gift_id = top.gift_id,
-             tie_break_price = top.amount,
-             tie_break_user_ids = v_tied,
-             updated_at = now()
-       WHERE id = 1;
-      RETURN json_build_object('result', 'TIE_BREAK', 'gift_id', top.gift_id,
-                               'price', top.amount, 'user_ids', v_tied,
-                               'locked', gs.round_locked_count);
-    END IF;
-
+    -- 同價：最先出到這個價的人得標（ORDER BY updated_at ASC），不再暫停決鬥
     PERFORM _lock_gift(top.gift_id, top.user_id, top.amount, gs.current_round);
     gs.round_locked_count := gs.round_locked_count + 1;
   END LOOP;
@@ -489,7 +478,7 @@ BEGIN
   END IF;
 
   UPDATE gifts SET status = 'LEFTOVER' WHERE status = 'ACTIVE';
-  DELETE FROM bids;
+  DELETE FROM bids WHERE true;
   -- 同步揭曉：此刻才公開送禮人
   UPDATE gifts g SET owner_name = u.name
     FROM gift_secrets s JOIN users u ON u.id = s.owner_user_id
@@ -508,11 +497,11 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
 BEGIN
   PERFORM _assert_host(p_key);
   PERFORM 1 FROM game_state WHERE id = 1 FOR UPDATE;
-  DELETE FROM bids;
+  DELETE FROM bids WHERE true;
   UPDATE gifts SET status = 'ACTIVE', winner_user_id = NULL, winning_price = NULL,
-                   won_round = NULL, owner_name = NULL;
-  UPDATE users SET won_gift_id = NULL;
-  UPDATE gift_heat SET top_amount = 0, bidder_count = 0, updated_at = now();
+                   won_round = NULL, owner_name = NULL WHERE true;
+  UPDATE users SET won_gift_id = NULL WHERE true;
+  UPDATE gift_heat SET top_amount = 0, bidder_count = 0, updated_at = now() WHERE true;
   UPDATE game_state SET current_round = 1, status = 'WAITING', registration_open = true,
          round_ends_at = NULL, round_target = 5, round_locked_count = 0,
          tie_break_gift_id = NULL, tie_break_price = NULL, tie_break_user_ids = NULL,

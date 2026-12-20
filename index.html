@@ -81,6 +81,8 @@ const S = {
 const UI = { view: 'landing', pinFor: null, editing: false, busy: false, viewKey: null };
 const userName = id => (S.users.find(u => u.id === id) || {}).name || '？';
 const giftById = id => S.gifts.find(g => g.id === id);
+const HEAT_COLS = 'gift_id,top_amount,bidder_count,leader_name';
+const heatOf = id => S.heat.find(h => h.gift_id === id) || { top_amount: 0, bidder_count: 0, leader_name: null };
 const serverNow = () => Date.now() + S.clockOffset;
 const regOpen = () => !!(S.game && S.game.registration_open && S.game.status === 'WAITING');
 const secondsLeft = () => {
@@ -104,17 +106,29 @@ async function fetchPublic() {
     sb.from('gifts').select('id,gift_number,clues,photo_path,owner_name,status,winner_user_id,winning_price,won_round').order('gift_number'),
     sb.from('users').select('id,name,won_gift_id').order('joined_at'),
   ];
-  if (IS_HOST) reqs.push(sb.from('gift_heat').select('gift_id,top_amount,bidder_count'));
+  reqs.push(sb.from('gift_heat').select(HEAT_COLS));
   const res = await Promise.all(reqs);
   const bad = res.find(r => r.error);
   if (bad) throw bad.error;
   S.game = res[0].data; S.gifts = res[1].data || []; S.users = res[2].data || [];
-  if (IS_HOST) S.heat = res[3].data || [];
+  S.heat = res[3].data || [];
 }
 
-// 即時同步：任何變動 → 合併成一次重抓
-let refreshTimer = null, refreshing = false, refreshAgain = false;
-function scheduleRefresh(delay = 250) { clearTimeout(refreshTimer); refreshTimer = setTimeout(refresh, delay); }
+// 即時同步：變動合併成定時重抓（節流，不會在連續出價時餓死）
+let refreshTimer = null, heatTimer = null, refreshing = false, refreshAgain = false;
+function scheduleRefresh(delay = 250) {
+  if (refreshTimer) return;
+  refreshTimer = setTimeout(() => { refreshTimer = null; refresh(); }, delay);
+}
+// 熱度榜變動只重抓 gift_heat（每次出價都會觸發，40 支手機一起收）
+function scheduleHeat() {
+  if (heatTimer || refreshTimer) return;
+  heatTimer = setTimeout(async () => {
+    heatTimer = null;
+    const { data, error } = await sb.from('gift_heat').select(HEAT_COLS);
+    if (!error && data) { S.heat = data; render(); }
+  }, IS_HOST ? 300 : 1000);
+}
 async function refresh() {
   if (refreshing) { refreshAgain = true; return; }
   refreshing = true;
@@ -130,9 +144,9 @@ async function refresh() {
   }
 }
 function subscribeRealtime() {
-  const tables = IS_HOST ? ['game_state', 'gifts', 'users', 'gift_heat'] : ['game_state', 'gifts', 'users'];
   let ch = sb.channel('party-' + Math.random().toString(36).slice(2));
-  tables.forEach(t => { ch = ch.on('postgres_changes', { event: '*', schema: 'public', table: t }, () => scheduleRefresh()); });
+  ['game_state', 'gifts', 'users'].forEach(t => { ch = ch.on('postgres_changes', { event: '*', schema: 'public', table: t }, () => scheduleRefresh()); });
+  ch = ch.on('postgres_changes', { event: '*', schema: 'public', table: 'gift_heat' }, () => scheduleHeat());
   ch.subscribe(status => { if (status === 'SUBSCRIBED') scheduleRefresh(0); });
   setInterval(() => scheduleRefresh(0), 15000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) { syncClock(); scheduleRefresh(0); } });
@@ -327,6 +341,7 @@ async function doBid(giftId, delta, allIn = false) {
   const { data, error } = await sb.rpc('place_bid', { p_user: sess.id, p_pin: sess.pin, p_gift_id: giftId, p_delta: delta, p_all_in: allIn });
   if (error) { toast(error.message, 'err'); return; }
   if (seq === bidSeq) { applyGuestJson(data); render(); }
+  scheduleHeat();
 }
 
 function forgetMe() {
@@ -372,6 +387,9 @@ function renderLanding() {
       <div class="p-2">
         <div class="flex items-center justify-between"><span class="text-xl font-black text-pink-300">#${x.gift_number}</span>${badge(x)}</div>
         <div class="flex flex-wrap gap-1 mt-1">${clueChips(x.clues, 'text-xs')}</div>
+        ${x.status === 'ACTIVE' && !regOpen() && heatOf(x.id).top_amount
+          ? `<div class="text-xs mt-1 text-amber-300">🔥 $${heatOf(x.id).top_amount}・${esc(heatOf(x.id).leader_name || '？')}</div>` : ''}
+        ${x.status === 'LOCKED' ? `<div class="text-xs mt-1 text-white/60">${esc(userName(x.winner_user_id))} $${x.winning_price}</div>` : ''}
       </div>
     </div>`).join('');
   $app.innerHTML = `
@@ -450,18 +468,6 @@ function guestHeader() {
   </div>`;
 }
 
-function tieBannerForGuest() {
-  const g = S.game;
-  if (g.status !== 'TIE_BREAK') return '';
-  const gift = giftById(g.tie_break_gift_id);
-  const mine = (g.tie_break_user_ids || []).includes(S.me.id);
-  const names = (g.tie_break_user_ids || []).map(userName).map(esc).join(' vs ');
-  return `<div class="${mine ? 'bg-rose-600 pulse-ring' : 'bg-rose-900/70'} rounded-2xl p-4 mb-4 pop">
-    <div class="text-lg font-black">⚔️ ${mine ? '你在決鬥中！請和對手原位包剪揼' : '撞價決鬥中'}</div>
-    <div class="text-sm mt-1">#${gift ? gift.gift_number : '?'} ・ $${g.tie_break_price} ・ ${names}</div>
-  </div>`;
-}
-
 function renderOwnGiftCard() {
   const g = (S.ownGift && giftById(S.ownGift.id)) || S.ownGift;
   if (!g) return '';
@@ -506,9 +512,17 @@ function renderGuestWon() {
     <div class="mt-6 rounded-2xl bg-gradient-to-br from-fuchsia-600 to-pink-600 p-5 pop">
       <div class="text-sm text-white/80">🎁 這份禮物來自</div>
       <div class="text-3xl font-black mt-1">${esc(S.wonFrom || (g && g.owner_name) || '？')}</div>
-      <div class="text-sm text-white/80 mt-2">${S.game.status === 'REVEAL' ? '可以拆禮物了！' : '先別聲張，等主持「同步拆禮」！'}</div>
+      ${S.game.status === 'REVEAL' ? '<div class="text-sm text-white/80 mt-2">可以拆禮物了！</div>' : ''}
     </div>
   </div>`;
+}
+
+function heatLine(g) {
+  const h = heatOf(g.id);
+  if (!h.top_amount) return `<div class="text-xs text-white/40 mt-2">還沒有人出價</div>`;
+  const mine = S.me && h.leader_name === S.me.name;
+  return `<div class="text-sm mt-2 ${mine ? 'text-emerald-300 font-bold' : 'text-white/70'}">
+    🔥 $${h.top_amount}・${mine ? '你領先中' : `領先：${esc(h.leader_name || '？')}`}・👥 ${h.bidder_count}</div>`;
 }
 
 function renderGuestGiftCard(g) {
@@ -529,6 +543,7 @@ function renderGuestGiftCard(g) {
             <div class="text-xl font-black ${my ? 'text-amber-300' : 'text-white/30'}">$${my}</div></div>
         </div>
         <div class="flex flex-wrap gap-1.5 mt-1">${clueChips(g.clues)}</div>
+        ${regOpen() ? '' : heatLine(g)}
       </div>
     </div>
     ${regOpen() ? '' : `
@@ -564,12 +579,10 @@ function renderBidPage() {
       ? `登記中：目前 ${S.gifts.length} 份禮物。主持開始第 1 輪後就會截止登記並開始競投。`
       : ({
           WAITING: '等待主持開始下一輪。已出的價會保留到下一輪。',
-          BIDDING: `暗標進行中：別人看不到你的出價。倒數結束時，全場最高價的 ${g.round_target} 份會被鎖定。`,
-          TIE_BREAK: '有人撞價，主持處理決鬥中，暫停出價。',
+          BIDDING: `倒數結束時，全場最高價的 ${g.round_target} 份會被鎖定；同價時最先出到該價的人得標。`,
           PENALTY_READY: '競投結束！等主持分配懲罰區並同步拆禮。'
         }[g.status] || '');
     body = `
-      ${tieBannerForGuest()}
       ${renderOwnGiftCard()}
       <div class="text-sm text-white/60 mb-3">${hint}</div>
       <div class="space-y-3">${active.map(renderGuestGiftCard).join('') || '<div class="text-white/50">還沒有其他禮物</div>'}</div>
@@ -614,8 +627,7 @@ const hostStart = () => {
       !confirm(`開始第 1 輪會截止登記（目前 ${S.gifts.length} 份禮物）。確定開始？`)) return;
   return hostCall('start_round', { p_seconds: ROUND_SECONDS }, `第 ${S.game.current_round} 輪開始！`);
 };
-const hostSettle = () => hostCall('settle_round', {}, d => d && d.result === 'TIE_BREAK' ? '⚔️ 撞價！請主持決鬥' : '本輪鎖定完成');
-const hostTie = uid => hostCall('resolve_tie', { p_winner: uid }, `${userName(uid)} 勝出！`);
+const hostSettle = () => hostCall('settle_round', {}, '本輪鎖定完成');
 const hostToggleReg = () => hostCall('set_registration', { p_open: !S.game.registration_open },
   d => d && d.registration_open ? '已重開登記' : '已截止登記');
 const hostPenalty = () => {
@@ -629,7 +641,7 @@ function maybeAutoSettle() {
   if (autoSettledFor === endsAt) return;
   if (new Date(endsAt).getTime() + 1500 <= serverNow()) {
     autoSettledFor = endsAt;
-    hostCall('settle_round', {}, d => d && d.result === 'TIE_BREAK' ? '⚔️ 撞價！請主持決鬥' : '時間到，本輪已結算');
+    hostCall('settle_round', {}, '時間到，本輪已結算');
   }
 }
 
@@ -646,7 +658,7 @@ function renderHost() {
   const open = regOpen();
   const active = S.gifts.filter(x => x.status === 'ACTIVE');
   const heatMap = Object.fromEntries(S.heat.map(h => [h.gift_id, h]));
-  const hot = active.map(x => ({ ...x, h: heatMap[x.id] || { top_amount: 0, bidder_count: 0 } }))
+  const hot = active.map(x => ({ ...x, h: heatMap[x.id] || { top_amount: 0, bidder_count: 0, leader_name: null } }))
     .sort((a, b) => b.h.top_amount - a.h.top_amount || b.h.bidder_count - a.h.bidder_count || a.gift_number - b.gift_number);
   const won = S.gifts.filter(x => ['LOCKED', 'PENALTY'].includes(x.status))
     .sort((a, b) => (a.status === 'PENALTY') - (b.status === 'PENALTY') || (b.won_round || 0) - (a.won_round || 0) || a.gift_number - b.gift_number);
@@ -655,26 +667,6 @@ function renderHost() {
   const canToggleReg = st === 'WAITING' && g.current_round === 1 && !S.gifts.some(x => x.status !== 'ACTIVE');
   const B = (label, onclick, enabled, cls) =>
     `<button class="px-5 py-3 rounded-xl font-bold text-lg ${cls} disabled:opacity-25" ${enabled && !hostBusy ? '' : 'disabled'} onclick="${onclick}">${label}</button>`;
-
-  let tie = '';
-  if (st === 'TIE_BREAK') {
-    const tg = giftById(g.tie_break_gift_id);
-    tie = `
-    <div class="mt-5 rounded-3xl bg-gradient-to-r from-rose-700 to-red-600 p-6 pulse-ring pop">
-      <div class="flex flex-wrap items-center gap-6">
-        ${photoImg(tg, 'w-28 h-28 rounded-2xl')}
-        <div class="flex-1">
-          <div class="text-3xl font-black">⚔️ 原位包剪揼決鬥！</div>
-          <div class="text-xl mt-1">#${tg ? tg.gift_number : '?'} ・ 撞價 <b>$${g.tie_break_price}</b></div>
-          <div class="mt-2 flex flex-wrap gap-2">${clueChips(tg && tg.clues, 'text-lg')}</div>
-        </div>
-      </div>
-      <div class="mt-4 text-white/80">點選現場勝出者：</div>
-      <div class="mt-2 flex flex-wrap gap-3">${(g.tie_break_user_ids || []).map(uid =>
-        `<button class="px-6 py-4 rounded-2xl bg-white text-rose-700 text-2xl font-black hover:scale-105 transition disabled:opacity-40" ${hostBusy ? 'disabled' : ''}
-           onclick="hostTie('${uid}')">${esc(userName(uid))}</button>`).join('')}</div>
-    </div>`;
-  }
 
   $app.innerHTML = `
   <div class="max-w-[1600px] mx-auto p-6">
@@ -707,18 +699,18 @@ function renderHost() {
       ${B('💀 分配最後懲罰區 & 同步拆禮', 'hostPenalty()', st === 'PENALTY_READY' || (st === 'WAITING' && active.length <= 5 && active.length > 0), 'bg-amber-500 text-black')}
       ${canToggleReg ? B(g.registration_open ? '🔒 截止登記' : '🔓 重開登記', 'hostToggleReg()', true, 'bg-sky-700 text-base') : ''}
     </div>
-    ${tie}
 
     <div class="mt-5 grid grid-cols-1 lg:grid-cols-2 gap-5">
       <div class="glass rounded-3xl p-5">
-        <div class="text-2xl font-black mb-3">${open ? `🎁 已登記禮物（${S.gifts.length}）` : '🔥 實時競投熱度榜 <span class="text-sm text-white/50 font-normal">暗標：只顯示最高價與人數</span>'}</div>
+        <div class="text-2xl font-black mb-3">${open ? `🎁 已登記禮物（${S.gifts.length}）` : '🔥 實時競投熱度榜 <span class="text-sm text-white/50 font-normal">同價時最先出到該價者領先</span>'}</div>
         <div class="space-y-2 max-h-[62vh] overflow-auto pr-1">
           ${hot.map((x, i) => `
-          <div class="flex items-center gap-4 rounded-2xl px-3 py-2 ${x.h.top_amount ? (i < 5 && st === 'BIDDING' ? 'bg-pink-600/30 border border-pink-400/40' : 'bg-white/5') : 'bg-white/[0.03]'}">
+          <div class="flex items-center gap-4 rounded-2xl px-3 py-2 ${x.h.top_amount ? (i < g.round_target && st === 'BIDDING' ? 'bg-pink-600/30 border border-pink-400/40' : 'bg-white/5') : 'bg-white/[0.03]'}">
             ${photoImg(x, 'w-16 h-16 rounded-xl shrink-0')}
             <div class="text-3xl font-black text-pink-300 w-16">#${x.gift_number}</div>
             <div class="flex-1 flex flex-wrap gap-1.5">${clueChips(x.clues, 'text-base')}</div>
-            ${open ? '' : `<div class="text-right w-24"><div class="text-3xl font-black text-amber-300">$${x.h.top_amount}</div></div>
+            ${open ? '' : `<div class="text-right w-36"><div class="text-3xl font-black text-amber-300">$${x.h.top_amount}</div>
+              <div class="text-base font-bold truncate ${x.h.leader_name ? 'text-white' : 'text-white/30'}">${x.h.leader_name ? '👑 ' + esc(x.h.leader_name) : '—'}</div></div>
             <div class="text-right w-16 text-xl">👥 ${x.h.bidder_count}</div>`}
           </div>`).join('') || `<div class="text-white/50">${open ? '等賓客掃碼登記…' : '沒有競投中的禮物'}</div>`}
         </div>
