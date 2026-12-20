@@ -1,40 +1,34 @@
 -- =====================================================================
--- 🎁 40 人劇透暗標交換禮物 — Supabase 安裝 SQL
--- 用法：整份貼進 Supabase → SQL Editor → Run。可重複執行（會清空遊戲資料，
---       但保留 gift_catalog 禮物清單）。
+-- 🎁 40 人劇透暗標交換禮物 — Supabase 安裝 SQL（v2：賓客自助登記）
+-- 用法：整份貼進 Supabase → SQL Editor → Run。可重複執行（會清空所有遊戲資料）。
 --
--- 與原規格的主要差異：
---   * 所有寫入都經 SQL 函式（RPC），出價上限、截標時間、結算都在伺服器端
---     單一交易內完成，不怕多按、競態或主持端斷線留下半套狀態。
---   * RLS 開啟：匿名只可「讀」公開表；PIN、出價明細、禮物真相不外露。
---   * 禮物資料放在 gift_catalog（主持在 Table Editor 編輯），
---     按「重置遊戲」時才複製進遊戲。real_item / owner_name 到 REVEAL 才公開。
+-- 設計重點：
+--   * 賓客自己登記：名字 + 4 位 PIN + 包裝相片 + 3 個劇透字，系統自動配禮物編號，
+--     禮物和登記人綁定（伺服器端防自投，不靠自報編號）。
+--   * 包裝相片放 Storage 公開 bucket「gift-photos」，一開始就公開。
+--   * 送禮人身分到「同步拆禮」才公開。
+--   * 所有寫入都經 SQL 函式（RPC）；出價上限、截標時間、結算都在伺服器端單一交易內完成。
+--   * RLS 開啟：匿名只可讀公開表；PIN、出價明細、送禮人對應不外露。
 --   * Host Key 寫死在 _assert_host()，要改請同時改 index.html 的 HOST_KEY。
 -- =====================================================================
 
--- ---------- 0. 清除舊遊戲物件（保留 gift_catalog） ----------
-DROP TABLE IF EXISTS bids, gift_heat, user_secrets, gifts, users, game_state CASCADE;
-DROP FUNCTION IF EXISTS server_now, join_game, guest_state, place_bid,
-  start_round, settle_round, resolve_tie, assign_penalty, reset_game,
-  _assert_host, _guest_json, _lock_gift, _settle_continue, _refresh_heat,
-  _bids_heat_trigger CASCADE;
+-- ---------- 0. 清除舊物件（含 v1 的 gift_catalog / join_game / reset_game） ----------
+DROP TABLE IF EXISTS bids, gift_heat, gift_secrets, user_secrets, gifts, users, game_state, gift_catalog CASCADE;
+DROP FUNCTION IF EXISTS server_now, join_game, register_guest, login_guest, guest_state, update_my_gift,
+  place_bid, start_round, settle_round, resolve_tie, assign_penalty, reset_game, reset_bidding, reset_all,
+  set_registration, _assert_host, _guest_json, _check_gift_input, _lock_gift, _settle_continue,
+  _refresh_heat, _bids_heat_trigger CASCADE;
 
--- ---------- 1. 禮物清單（主持編輯這張） ----------
-CREATE TABLE IF NOT EXISTS gift_catalog (
-  gift_number INT PRIMARY KEY,
-  owner_name  TEXT,
-  clues       TEXT[] NOT NULL CHECK (array_length(clues, 1) = 3),
-  real_item   TEXT NOT NULL
-);
-
--- ---------- 2. 遊戲狀態（永遠只有 id = 1） ----------
+-- ---------- 1. 遊戲狀態（永遠只有 id = 1） ----------
 CREATE TABLE game_state (
   id INT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
   current_round INT NOT NULL DEFAULT 1,
   status TEXT NOT NULL DEFAULT 'WAITING'
     CHECK (status IN ('WAITING','BIDDING','TIE_BREAK','PENALTY_READY','REVEAL')),
+  registration_open BOOLEAN NOT NULL DEFAULT true,
+  max_gifts INT NOT NULL DEFAULT 40,             -- 登記上限，可在 Table Editor 改
   round_ends_at TIMESTAMPTZ,
-  round_target INT NOT NULL DEFAULT 5,          -- 本輪要鎖幾份
+  round_target INT NOT NULL DEFAULT 5,
   round_locked_count INT NOT NULL DEFAULT 0,
   tie_break_gift_id INT,
   tie_break_price INT,
@@ -43,11 +37,10 @@ CREATE TABLE game_state (
 );
 INSERT INTO game_state (id) VALUES (1);
 
--- ---------- 3. 賓客（公開：不含 PIN） ----------
+-- ---------- 2. 賓客（公開：不含 PIN、不含自己帶哪份禮物） ----------
 CREATE TABLE users (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   name TEXT NOT NULL,
-  own_gift_number INT,                  -- 自己帶來的禮物（防自投）
   won_gift_id INT,
   joined_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -58,21 +51,28 @@ CREATE TABLE user_secrets (
   pin_code TEXT NOT NULL CHECK (pin_code ~ '^[0-9]{4}$')
 );
 
--- ---------- 4. 遊戲中的禮物 ----------
+-- ---------- 3. 禮物（公開：編號、相片、劇透字、競投結果） ----------
 CREATE TABLE gifts (
   id SERIAL PRIMARY KEY,
   gift_number INT UNIQUE NOT NULL,
   clues TEXT[] NOT NULL,
+  photo_path TEXT,                      -- Storage gift-photos 內的路徑
   owner_name TEXT,                      -- REVEAL 才填
-  real_item TEXT,                       -- REVEAL 才填
   status TEXT NOT NULL DEFAULT 'ACTIVE'
     CHECK (status IN ('ACTIVE','LOCKED','PENALTY','LEFTOVER')),
   winner_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
   winning_price INT,
-  won_round INT
+  won_round INT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- ---------- 5. 出價（私密，只經 RPC 存取） ----------
+-- 送禮人對應（私密）
+CREATE TABLE gift_secrets (
+  gift_id INT PRIMARY KEY REFERENCES gifts(id) ON DELETE CASCADE,
+  owner_user_id UUID UNIQUE REFERENCES users(id) ON DELETE SET NULL
+);
+
+-- ---------- 4. 出價（私密，只經 RPC 存取） ----------
 CREATE TABLE bids (
   id SERIAL PRIMARY KEY,
   user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -82,7 +82,7 @@ CREATE TABLE bids (
   UNIQUE (user_id, gift_id)
 );
 
--- ---------- 6. 熱度榜（公開：只有最高價與人數，不含人名） ----------
+-- ---------- 5. 熱度榜（公開：只有最高價與人數） ----------
 CREATE TABLE gift_heat (
   gift_id INT PRIMARY KEY REFERENCES gifts(id) ON DELETE CASCADE,
   top_amount INT NOT NULL DEFAULT 0,
@@ -118,20 +118,48 @@ FOR EACH ROW EXECUTE FUNCTION _bids_heat_trigger();
 CREATE FUNCTION _assert_host(p_key TEXT) RETURNS void
 LANGUAGE plpgsql AS $$
 BEGIN
-  IF p_key IS DISTINCT FROM '2048' THEN
-    RAISE EXCEPTION '主持密碼錯誤';
-  END IF;
+  IF p_key IS DISTINCT FROM '2048' THEN RAISE EXCEPTION '主持密碼錯誤'; END IF;
 END $$;
 
 CREATE FUNCTION _guest_json(p_user UUID) RETURNS json
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
   SELECT json_build_object(
-    'user',    (SELECT row_to_json(u) FROM users u WHERE u.id = p_user),
-    'bids',    COALESCE((SELECT json_agg(json_build_object('gift_id', gift_id, 'amount', amount) ORDER BY gift_id)
-                         FROM bids WHERE user_id = p_user), '[]'::json),
-    'balance', 100 - COALESCE((SELECT sum(amount) FROM bids WHERE user_id = p_user), 0)
+    'user',     (SELECT row_to_json(u) FROM users u WHERE u.id = p_user),
+    'own_gift', (SELECT row_to_json(g) FROM gifts g JOIN gift_secrets s ON s.gift_id = g.id
+                  WHERE s.owner_user_id = p_user),
+    'bids',     COALESCE((SELECT json_agg(json_build_object('gift_id', gift_id, 'amount', amount) ORDER BY gift_id)
+                          FROM bids WHERE user_id = p_user), '[]'::json),
+    'balance',  100 - COALESCE((SELECT sum(amount) FROM bids WHERE user_id = p_user), 0)
   );
 $$;
+
+-- 檢查劇透字與相片路徑，回傳整理後的劇透字
+CREATE FUNCTION _check_gift_input(p_clues TEXT[], p_photo_path TEXT) RETURNS TEXT[]
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+DECLARE
+  v TEXT[];
+  c TEXT;
+BEGIN
+  IF p_clues IS NULL OR array_length(p_clues, 1) IS DISTINCT FROM 3 THEN
+    RAISE EXCEPTION '請填 3 個劇透字';
+  END IF;
+  v := ARRAY[]::TEXT[];
+  FOREACH c IN ARRAY p_clues LOOP
+    c := btrim(COALESCE(c, ''));
+    IF c = '' THEN RAISE EXCEPTION '3 個劇透字都要填'; END IF;
+    IF length(c) > 12 THEN RAISE EXCEPTION '每個劇透字最多 12 個字'; END IF;
+    v := v || c;
+  END LOOP;
+  IF p_photo_path IS NOT NULL THEN
+    IF p_photo_path !~ '^uploads/[0-9a-f-]{36}\.(jpg|jpeg|png|webp)$' THEN
+      RAISE EXCEPTION '相片路徑不正確';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM storage.objects WHERE bucket_id = 'gift-photos' AND name = p_photo_path) THEN
+      RAISE EXCEPTION '相片還沒上傳完成，請再試一次';
+    END IF;
+  END IF;
+  RETURN v;
+END $$;
 
 -- 鎖定一份禮物：得主離場（其他出價作廢），落選者出價刪除＝即時退錢
 CREATE FUNCTION _lock_gift(p_gift INT, p_user UUID, p_price INT, p_round INT) RETURNS void
@@ -188,7 +216,6 @@ BEGIN
     gs.round_locked_count := gs.round_locked_count + 1;
   END LOOP;
 
-  -- 本輪結束
   SELECT count(*) INTO v_active FROM gifts WHERE status = 'ACTIVE';
   UPDATE game_state SET
          status = CASE WHEN v_active <= 5 THEN 'PENALTY_READY' ELSE 'WAITING' END,
@@ -208,51 +235,86 @@ END $$;
 CREATE FUNCTION server_now() RETURNS timestamptz
 LANGUAGE sql STABLE AS $$ SELECT clock_timestamp(); $$;
 
-CREATE FUNCTION join_game(p_name TEXT, p_pin TEXT, p_gift_number INT) RETURNS json
+-- 登記入場：建立賓客 + 禮物，自動配編號。同名同 PIN 再送一次 = 直接登入（防重送）。
+CREATE FUNCTION register_guest(p_name TEXT, p_pin TEXT, p_clues TEXT[], p_photo_path TEXT) RETURNS json
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
 DECLARE
   v_name TEXT := btrim(COALESCE(p_name, ''));
   v_user users;
-  v_status TEXT;
+  v_clues TEXT[];
+  gs game_state;
+  v_num INT;
+  v_gift INT;
 BEGIN
   IF v_name = '' OR length(v_name) > 20 THEN RAISE EXCEPTION '名字需為 1–20 個字'; END IF;
   IF COALESCE(p_pin, '') !~ '^[0-9]{4}$' THEN RAISE EXCEPTION 'PIN 必須是 4 位數字'; END IF;
 
+  SELECT * INTO gs FROM game_state WHERE id = 1 FOR UPDATE;   -- 登記逐筆排隊，編號不會撞
+
   SELECT u.* INTO v_user FROM users u WHERE lower(btrim(u.name)) = lower(v_name);
   IF FOUND THEN
-    IF NOT EXISTS (SELECT 1 FROM user_secrets WHERE user_id = v_user.id AND pin_code = p_pin) THEN
-      RAISE EXCEPTION '這個名字已有人使用（或 PIN 不正確）';
+    IF EXISTS (SELECT 1 FROM user_secrets WHERE user_id = v_user.id AND pin_code = p_pin) THEN
+      RETURN _guest_json(v_user.id);
     END IF;
-    RETURN _guest_json(v_user.id);        -- 斷線重連
+    RAISE EXCEPTION '這個名字已有人使用（或 PIN 不正確）';
   END IF;
 
-  SELECT status INTO v_status FROM game_state WHERE id = 1;
-  IF v_status = 'REVEAL' THEN RAISE EXCEPTION '遊戲已結束，無法新加入'; END IF;
-  IF NOT EXISTS (SELECT 1 FROM gifts WHERE gift_number = p_gift_number) THEN
-    RAISE EXCEPTION '找不到 % 號禮物，請確認你帶來的禮物編號', p_gift_number;
+  IF NOT gs.registration_open OR gs.status <> 'WAITING' THEN
+    RAISE EXCEPTION '登記已截止';
   END IF;
+  v_clues := _check_gift_input(p_clues, p_photo_path);
 
-  BEGIN
-    INSERT INTO users (name, own_gift_number) VALUES (v_name, p_gift_number)
-    RETURNING * INTO v_user;
-  EXCEPTION WHEN unique_violation THEN
-    RAISE EXCEPTION '這個名字剛被別人使用，請換一個';
-  END;
+  SELECT min(n) INTO v_num FROM generate_series(1, gs.max_gifts) n
+   WHERE NOT EXISTS (SELECT 1 FROM gifts WHERE gift_number = n);
+  IF v_num IS NULL THEN RAISE EXCEPTION '禮物已滿 % 份，登記已截止', gs.max_gifts; END IF;
+
+  INSERT INTO users (name) VALUES (v_name) RETURNING * INTO v_user;
   INSERT INTO user_secrets (user_id, pin_code) VALUES (v_user.id, p_pin);
+  INSERT INTO gifts (gift_number, clues, photo_path) VALUES (v_num, v_clues, p_photo_path)
+  RETURNING id INTO v_gift;
+  INSERT INTO gift_secrets (gift_id, owner_user_id) VALUES (v_gift, v_user.id);
+  INSERT INTO gift_heat (gift_id) VALUES (v_gift);
   RETURN _guest_json(v_user.id);
+END $$;
+
+CREATE FUNCTION login_guest(p_name TEXT, p_pin TEXT) RETURNS json
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public AS $$
+DECLARE v_id UUID;
+BEGIN
+  SELECT u.id INTO v_id FROM users u JOIN user_secrets s ON s.user_id = u.id
+   WHERE lower(btrim(u.name)) = lower(btrim(COALESCE(p_name, ''))) AND s.pin_code = p_pin;
+  IF NOT FOUND THEN RAISE EXCEPTION '找不到這個名字，或 PIN 不正確'; END IF;
+  RETURN _guest_json(v_id);
 END $$;
 
 CREATE FUNCTION guest_state(p_user UUID, p_pin TEXT) RETURNS json
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public AS $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM user_secrets WHERE user_id = p_user AND pin_code = p_pin) THEN
-    RAISE EXCEPTION '登入資料失效，請重新入場';
+    RAISE EXCEPTION '登入資料失效，請重新登入';
   END IF;
   RETURN _guest_json(p_user);
 END $$;
 
+-- 登記期間修改自己的禮物（p_photo_path 為 NULL = 保留原相片）
+CREATE FUNCTION update_my_gift(p_user UUID, p_pin TEXT, p_clues TEXT[], p_photo_path TEXT DEFAULT NULL) RETURNS json
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+DECLARE
+  gs game_state;
+  v_clues TEXT[];
+BEGIN
+  SELECT * INTO gs FROM game_state WHERE id = 1 FOR SHARE;
+  IF NOT EXISTS (SELECT 1 FROM user_secrets WHERE user_id = p_user AND pin_code = p_pin) THEN
+    RAISE EXCEPTION '登入資料失效，請重新登入';
+  END IF;
+  IF NOT gs.registration_open OR gs.status <> 'WAITING' THEN RAISE EXCEPTION '登記已截止，不能再修改'; END IF;
+  v_clues := _check_gift_input(p_clues, p_photo_path);
+  UPDATE gifts g SET clues = v_clues, photo_path = COALESCE(p_photo_path, g.photo_path)
+    FROM gift_secrets s WHERE s.gift_id = g.id AND s.owner_user_id = p_user;
+  RETURN _guest_json(p_user);
+END $$;
+
 -- 出價：p_delta 為增減額（例如 +10 / -5），p_all_in = true 時把可用籌碼全押此禮物。
--- 最終金額 <= 0 即撤回出價。
 CREATE FUNCTION place_bid(p_user UUID, p_pin TEXT, p_gift_id INT,
                           p_delta INT DEFAULT 0, p_all_in BOOLEAN DEFAULT false) RETURNS json
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
@@ -274,12 +336,14 @@ BEGIN
   SELECT u.* INTO v_user FROM users u JOIN user_secrets s ON s.user_id = u.id
    WHERE u.id = p_user AND s.pin_code = p_pin
    FOR UPDATE OF u;                       -- 同一人的出價逐筆排隊，杜絕超支
-  IF NOT FOUND THEN RAISE EXCEPTION '登入資料失效，請重新入場'; END IF;
+  IF NOT FOUND THEN RAISE EXCEPTION '登入資料失效，請重新登入'; END IF;
   IF v_user.won_gift_id IS NOT NULL THEN RAISE EXCEPTION '你已經得到禮物了'; END IF;
 
   SELECT * INTO v_gift FROM gifts WHERE id = p_gift_id;
   IF NOT FOUND OR v_gift.status <> 'ACTIVE' THEN RAISE EXCEPTION '這份禮物已不在競投中'; END IF;
-  IF v_gift.gift_number = v_user.own_gift_number THEN RAISE EXCEPTION '不可投自己帶來的禮物'; END IF;
+  IF EXISTS (SELECT 1 FROM gift_secrets WHERE gift_id = p_gift_id AND owner_user_id = p_user) THEN
+    RAISE EXCEPTION '不可投自己帶來的禮物';
+  END IF;
 
   SELECT COALESCE(max(amount) FILTER (WHERE gift_id = p_gift_id), 0),
          COALESCE(sum(amount) FILTER (WHERE gift_id <> p_gift_id), 0)
@@ -289,9 +353,7 @@ BEGIN
 
   v_new := CASE WHEN p_all_in THEN v_max ELSE v_cur + COALESCE(p_delta, 0) END;
   IF v_new < 0 THEN v_new := 0; END IF;
-  IF v_new > v_max THEN
-    RAISE EXCEPTION '籌碼不足：這份禮物最多可出 $%', v_max;
-  END IF;
+  IF v_new > v_max THEN RAISE EXCEPTION '籌碼不足：這份禮物最多可出 $%', v_max; END IF;
 
   IF v_new = 0 THEN
     DELETE FROM bids WHERE user_id = p_user AND gift_id = p_gift_id;
@@ -308,6 +370,20 @@ END $$;
 -- =====================================================================
 -- 公開 RPC：主持（需 Host Key）
 -- =====================================================================
+CREATE FUNCTION set_registration(p_key TEXT, p_open BOOLEAN) RETURNS json
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+DECLARE gs game_state;
+BEGIN
+  PERFORM _assert_host(p_key);
+  SELECT * INTO gs FROM game_state WHERE id = 1 FOR UPDATE;
+  IF p_open AND (gs.status <> 'WAITING' OR gs.current_round <> 1
+                 OR EXISTS (SELECT 1 FROM gifts WHERE status <> 'ACTIVE')) THEN
+    RAISE EXCEPTION '競投已開始，不能重開登記';
+  END IF;
+  UPDATE game_state SET registration_open = p_open, updated_at = now() WHERE id = 1;
+  RETURN json_build_object('registration_open', p_open);
+END $$;
+
 CREATE FUNCTION start_round(p_key TEXT, p_seconds INT DEFAULT 120) RETURNS json
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
 DECLARE
@@ -318,9 +394,10 @@ BEGIN
   SELECT * INTO gs FROM game_state WHERE id = 1 FOR UPDATE;
   IF gs.status <> 'WAITING' THEN RAISE EXCEPTION '目前狀態（%）不能開新一輪', gs.status; END IF;
   SELECT count(*) INTO v_active FROM gifts WHERE status = 'ACTIVE';
-  IF v_active <= 5 THEN RAISE EXCEPTION '只剩 % 份禮物，請直接分配懲罰區', v_active; END IF;
+  IF v_active <= 5 THEN RAISE EXCEPTION '只有 % 份禮物，請直接分配懲罰區', v_active; END IF;
 
   UPDATE game_state SET status = 'BIDDING',
+         registration_open = false,               -- 開第一輪即截止登記
          round_ends_at = clock_timestamp() + make_interval(secs => GREATEST(10, LEAST(p_seconds, 1800))),
          round_target = LEAST(5, v_active - 5),   -- 最後永遠留 5 份給懲罰區
          round_locked_count = 0,
@@ -330,11 +407,9 @@ BEGIN
   RETURN (SELECT row_to_json(g) FROM game_state g WHERE id = 1);
 END $$;
 
--- 截標並結算（倒數未完也可提早結算）
 CREATE FUNCTION settle_round(p_key TEXT) RETURNS json
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
-DECLARE
-  gs game_state;
+DECLARE gs game_state;
 BEGIN
   PERFORM _assert_host(p_key);
   SELECT * INTO gs FROM game_state WHERE id = 1 FOR UPDATE;   -- 等進行中的出價做完
@@ -346,8 +421,7 @@ END $$;
 
 CREATE FUNCTION resolve_tie(p_key TEXT, p_winner UUID) RETURNS json
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
-DECLARE
-  gs game_state;
+DECLARE gs game_state;
 BEGIN
   PERFORM _assert_host(p_key);
   SELECT * INTO gs FROM game_state WHERE id = 1 FOR UPDATE;
@@ -361,13 +435,13 @@ BEGIN
   RETURN _settle_continue();
 END $$;
 
--- 懲罰區：剩餘賓客 × 剩餘禮物 隨機錯排（避免抽中自己帶來的），然後同步揭曉
+-- 懲罰區：剩餘賓客 × 剩餘禮物 隨機錯排（避免抽中自己帶來的），然後同步揭曉送禮人
 CREATE FUNCTION assign_penalty(p_key TEXT) RETURNS json
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
 DECLARE
   gs game_state;
   v_users UUID[]; v_own INT[];
-  v_gifts INT[];  v_gnum INT[];
+  v_gifts INT[];
   v_perm INT[];
   m INT; n INT; k INT; i INT; attempt INT;
   ok BOOLEAN := true;
@@ -378,12 +452,12 @@ BEGIN
     RAISE EXCEPTION '目前狀態（%）不能分配懲罰區', gs.status;
   END IF;
 
-  SELECT array_agg(id ORDER BY r), array_agg(own_gift_number ORDER BY r)
+  SELECT array_agg(s.id ORDER BY s.r), array_agg(s.own ORDER BY s.r)
     INTO v_users, v_own
-    FROM (SELECT id, own_gift_number, random() AS r FROM users WHERE won_gift_id IS NULL) s;
-  SELECT array_agg(id ORDER BY gift_number), array_agg(gift_number ORDER BY gift_number)
-    INTO v_gifts, v_gnum
-    FROM gifts WHERE status = 'ACTIVE';
+    FROM (SELECT u.id, gsec.gift_id AS own, random() AS r
+            FROM users u LEFT JOIN gift_secrets gsec ON gsec.owner_user_id = u.id
+           WHERE u.won_gift_id IS NULL) s;
+  SELECT array_agg(id ORDER BY gift_number) INTO v_gifts FROM gifts WHERE status = 'ACTIVE';
   m := COALESCE(array_length(v_users, 1), 0);
   n := COALESCE(array_length(v_gifts, 1), 0);
   k := LEAST(m, n);
@@ -393,11 +467,11 @@ BEGIN
       v_perm := ARRAY(SELECT x FROM generate_series(1, n) x ORDER BY random());
       ok := true;
       FOR i IN 1..k LOOP
-        IF v_own[i] IS NOT DISTINCT FROM v_gnum[v_perm[i]] THEN ok := false; EXIT; END IF;
+        IF v_own[i] IS NOT DISTINCT FROM v_gifts[v_perm[i]] THEN ok := false; EXIT; END IF;
       END LOOP;
       EXIT WHEN ok;
     END LOOP;
-    -- 理論上只有「剩 1 人 1 禮而且是自己的」才會無解，此時照樣配對並回報
+    -- 只有「剩 1 人 1 禮而且是自己的」才會無解，此時照樣配對並回報
 
     FOR i IN 1..k LOOP
       UPDATE gifts SET status = 'PENALTY', winner_user_id = v_users[i],
@@ -409,10 +483,11 @@ BEGIN
 
   UPDATE gifts SET status = 'LEFTOVER' WHERE status = 'ACTIVE';
   DELETE FROM bids;
-  -- 同步揭曉：此刻才公開真相與送禮人
-  UPDATE gifts g SET real_item = c.real_item, owner_name = c.owner_name
-    FROM gift_catalog c WHERE c.gift_number = g.gift_number;
-  UPDATE game_state SET status = 'REVEAL', round_ends_at = NULL,
+  -- 同步揭曉：此刻才公開送禮人
+  UPDATE gifts g SET owner_name = u.name
+    FROM gift_secrets s JOIN users u ON u.id = s.owner_user_id
+   WHERE s.gift_id = g.id;
+  UPDATE game_state SET status = 'REVEAL', registration_open = false, round_ends_at = NULL,
          tie_break_gift_id = NULL, tie_break_price = NULL, tie_break_user_ids = NULL,
          updated_at = now()
    WHERE id = 1;
@@ -420,22 +495,38 @@ BEGIN
                            'guests_without_gift', m - k, 'self_match', NOT ok);
 END $$;
 
--- 重置：清空賓客、出價，從 gift_catalog 重新載入禮物
-CREATE FUNCTION reset_game(p_key TEXT) RETURNS json
+-- 重置競投：保留所有登記（賓客、禮物、相片），清掉出價與結果，重開登記
+CREATE FUNCTION reset_bidding(p_key TEXT) RETURNS json
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
 BEGIN
   PERFORM _assert_host(p_key);
   PERFORM 1 FROM game_state WHERE id = 1 FOR UPDATE;
-  TRUNCATE bids, gift_heat, user_secrets, gifts, users RESTART IDENTITY CASCADE;
-  INSERT INTO gifts (gift_number, clues)
-    SELECT gift_number, clues FROM gift_catalog ORDER BY gift_number;
-  INSERT INTO gift_heat (gift_id) SELECT id FROM gifts;
-  UPDATE game_state SET current_round = 1, status = 'WAITING', round_ends_at = NULL,
-         round_target = 5, round_locked_count = 0,
+  DELETE FROM bids;
+  UPDATE gifts SET status = 'ACTIVE', winner_user_id = NULL, winning_price = NULL,
+                   won_round = NULL, owner_name = NULL;
+  UPDATE users SET won_gift_id = NULL;
+  UPDATE gift_heat SET top_amount = 0, bidder_count = 0, updated_at = now();
+  UPDATE game_state SET current_round = 1, status = 'WAITING', registration_open = true,
+         round_ends_at = NULL, round_target = 5, round_locked_count = 0,
          tie_break_gift_id = NULL, tie_break_price = NULL, tie_break_user_ids = NULL,
          updated_at = now()
    WHERE id = 1;
   RETURN json_build_object('gifts', (SELECT count(*) FROM gifts));
+END $$;
+
+-- 清空全部：刪除所有賓客、禮物登記與出價（Storage 裡的相片檔不會刪，可在 Dashboard 清空 bucket）
+CREATE FUNCTION reset_all(p_key TEXT) RETURNS json
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+BEGIN
+  PERFORM _assert_host(p_key);
+  PERFORM 1 FROM game_state WHERE id = 1 FOR UPDATE;
+  TRUNCATE bids, gift_heat, gift_secrets, user_secrets, gifts, users RESTART IDENTITY CASCADE;
+  UPDATE game_state SET current_round = 1, status = 'WAITING', registration_open = true,
+         round_ends_at = NULL, round_target = 5, round_locked_count = 0,
+         tie_break_gift_id = NULL, tie_break_price = NULL, tie_break_user_ids = NULL,
+         updated_at = now()
+   WHERE id = 1;
+  RETURN json_build_object('ok', true);
 END $$;
 
 -- =====================================================================
@@ -447,24 +538,27 @@ ALTER TABLE gifts        ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gift_heat    ENABLE ROW LEVEL SECURITY;
 ALTER TABLE bids         ENABLE ROW LEVEL SECURITY;   -- 無 policy = 匿名不可讀寫
 ALTER TABLE user_secrets ENABLE ROW LEVEL SECURITY;
-ALTER TABLE gift_catalog ENABLE ROW LEVEL SECURITY;
+ALTER TABLE gift_secrets ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY public_read ON game_state FOR SELECT TO anon, authenticated USING (true);
 CREATE POLICY public_read ON users      FOR SELECT TO anon, authenticated USING (true);
 CREATE POLICY public_read ON gifts      FOR SELECT TO anon, authenticated USING (true);
 CREATE POLICY public_read ON gift_heat  FOR SELECT TO anon, authenticated USING (true);
 
-REVOKE ALL ON game_state, users, gifts, gift_heat, bids, user_secrets, gift_catalog FROM anon, authenticated;
+REVOKE ALL ON game_state, users, gifts, gift_heat, bids, user_secrets, gift_secrets FROM anon, authenticated;
 GRANT SELECT ON game_state, users, gifts, gift_heat TO anon, authenticated;
 
-REVOKE ALL ON FUNCTION _assert_host(TEXT), _guest_json(UUID), _lock_gift(INT, UUID, INT, INT),
-  _settle_continue(), _refresh_heat(INT), _bids_heat_trigger() FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION server_now(), join_game(TEXT, TEXT, INT), guest_state(UUID, TEXT),
-  place_bid(UUID, TEXT, INT, INT, BOOLEAN), start_round(TEXT, INT), settle_round(TEXT),
-  resolve_tie(TEXT, UUID), assign_penalty(TEXT), reset_game(TEXT) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION server_now(), join_game(TEXT, TEXT, INT), guest_state(UUID, TEXT),
-  place_bid(UUID, TEXT, INT, INT, BOOLEAN), start_round(TEXT, INT), settle_round(TEXT),
-  resolve_tie(TEXT, UUID), assign_penalty(TEXT), reset_game(TEXT) TO anon, authenticated;
+REVOKE ALL ON FUNCTION _assert_host(TEXT), _guest_json(UUID), _check_gift_input(TEXT[], TEXT),
+  _lock_gift(INT, UUID, INT, INT), _settle_continue(), _refresh_heat(INT), _bids_heat_trigger()
+  FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION server_now(), register_guest(TEXT, TEXT, TEXT[], TEXT), login_guest(TEXT, TEXT),
+  guest_state(UUID, TEXT), update_my_gift(UUID, TEXT, TEXT[], TEXT), place_bid(UUID, TEXT, INT, INT, BOOLEAN),
+  set_registration(TEXT, BOOLEAN), start_round(TEXT, INT), settle_round(TEXT), resolve_tie(TEXT, UUID),
+  assign_penalty(TEXT), reset_bidding(TEXT), reset_all(TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION server_now(), register_guest(TEXT, TEXT, TEXT[], TEXT), login_guest(TEXT, TEXT),
+  guest_state(UUID, TEXT), update_my_gift(UUID, TEXT, TEXT[], TEXT), place_bid(UUID, TEXT, INT, INT, BOOLEAN),
+  set_registration(TEXT, BOOLEAN), start_round(TEXT, INT), settle_round(TEXT), resolve_tie(TEXT, UUID),
+  assign_penalty(TEXT), reset_bidding(TEXT), reset_all(TEXT) TO anon, authenticated;
 
 -- ---------- Realtime ----------
 DO $$
@@ -478,20 +572,18 @@ BEGIN
   END LOOP;
 END $$;
 
--- ---------- 範例禮物（gift_catalog 已有資料時不會覆蓋） ----------
--- 正式派對：在 Table Editor 編輯 gift_catalog（1–40 號），再到大電視按「重置遊戲」載入。
-INSERT INTO gift_catalog (gift_number, clues, real_item) VALUES
-(1,  ARRAY['白色','重手','會令你流淚'],   '一袋 2kg 洋蔥'),
-(2,  ARRAY['長條形','會發熱','夜晚用'],   '高級恆溫暖水袋'),
-(3,  ARRAY['名牌','好輕','每日都用'],     '高級牌子牙線 1 盒'),
-(4,  ARRAY['圓形','好滑','大人細路都愛'], '巨型麻糬抱枕'),
-(5,  ARRAY['黑色','好硬','返工必備'],     '機械鍵盤手托'),
-(6,  ARRAY['液體','會起泡','香噴噴'],     'Aesop 洗手液'),
-(7,  ARRAY['金屬','會反光','越用越開心'], '復古手沖咖啡壺'),
-(8,  ARRAY['紅色','好刺激','小心燙口'],   '地獄級辣麵禮盒'),
-(9,  ARRAY['透明','易碎','裝滿希望'],     '水晶招財貓擺設'),
-(10, ARRAY['神秘','細細份','價值連城'],   '$200 超市現金券')
-ON CONFLICT (gift_number) DO NOTHING;
+-- =====================================================================
+-- Storage：包裝相片（公開 bucket，限圖片、5 MB）
+-- 匿名只可上傳到 uploads/ 資料夾，不可覆寫或刪除。
+-- =====================================================================
+INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+VALUES ('gift-photos', 'gift-photos', true, 5242880, ARRAY['image/jpeg','image/png','image/webp'])
+ON CONFLICT (id) DO UPDATE SET public = EXCLUDED.public,
+  file_size_limit = EXCLUDED.file_size_limit, allowed_mime_types = EXCLUDED.allowed_mime_types;
 
--- 載入禮物、初始化遊戲
-SELECT reset_game('2048');
+DROP POLICY IF EXISTS gift_photos_upload ON storage.objects;
+DROP POLICY IF EXISTS gift_photos_read ON storage.objects;
+CREATE POLICY gift_photos_upload ON storage.objects FOR INSERT TO anon, authenticated
+  WITH CHECK (bucket_id = 'gift-photos' AND (storage.foldername(name))[1] = 'uploads');
+CREATE POLICY gift_photos_read ON storage.objects FOR SELECT TO anon, authenticated
+  USING (bucket_id = 'gift-photos');
